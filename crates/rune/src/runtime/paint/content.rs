@@ -197,7 +197,32 @@ impl<S: 'static> Runtime<S> {
                     let pl_indent = spec.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk);
                     let pl_origin = [rest_origin[0] + pl_indent, rest_origin[1]];
                     let pl_r_origin = if scale_motion == ScaleMotion::Still { pl_origin } else { [0.0, 0.0] };
-                    let pl = self.text.layout_rich(&inp.placeholder, &[], spec.style, s, Some((w - pl_indent).max(1.0) / tk.max(1e-4)));
+                    let avail = ((x1 - x0 - pl_indent).max(1.0)) / tk.max(1e-4);
+                    let (pl, pl_clip) = if inp.single_line {
+                        let raw = self.text.layout_rich(&inp.placeholder, &[], spec.style, s, None);
+                        let pl = if raw.full_width() > avail + 0.5 {
+                            let mut pl_spec = crate::el::text(&inp.placeholder)
+                                .font(spec.style)
+                                .truncate()
+                                .text
+                                .unwrap();
+                            pl_spec.key_shape(s);
+                            truncated(&mut self.text, &pl_spec, s, avail).0
+                        } else {
+                            raw
+                        };
+                        let pl_clip = if pl.full_width() * tk > x1 - x0 {
+                            [clip[0].max(x0), clip[1], clip[2].min(x1), clip[3]]
+                        } else {
+                            clip
+                        };
+                        (pl, pl_clip)
+                    } else {
+                        (
+                            self.text.layout_rich(&inp.placeholder, &[], spec.style, s, Some((w - pl_indent).max(1.0) / tk.max(1e-4))),
+                            clip,
+                        )
+                    };
                     self.glyph_scratch.clear();
                     self.text.set_glyph_inks(inp.placeholder_color, &[]);
                     self.text.set_glide(glide);
@@ -205,7 +230,7 @@ impl<S: 'static> Runtime<S> {
                     self.text.set_glide([0.0; 2]);
                     let pc = premul(inp.placeholder_color, o, srgb);
                     for q in &self.glyph_scratch {
-                        self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, pc, clip, fade)
+                        self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, pc, pl_clip, fade)
                             .map(|g| zoom_glyph(g, pl_origin, pl_r_origin, tk / raster)));
                     }
                 }

@@ -60,3 +60,37 @@ fn secure_fields_keep_no_glyphs() {
     assert!(rt.instances.iter().any(|q| q.params[1] == KIND_GLYPH));
     assert_eq!(rt.text.glyph_cache.len(), 0);
 }
+
+/// A single-line field's placeholder never wraps onto a second line or overflows its width.
+#[test]
+fn single_line_placeholder_truncates_on_one_line_within_field_bounds() {
+    fn view(s: &crate::TextEdit, _: &mut Cx<crate::TextEdit>) -> El {
+        col().size(200.0, 80.0).child(
+            crate::text_input(s, crate::TextStyle::new(13.0, 400.0))
+                .single_line()
+                .placeholder(
+                    "Search PR title, #number, or author — PR başlığı, numarası veya yazarına göre ara",
+                    crate::Color::WHITE,
+                )
+                .key("search")
+                .size(120.0, 24.0)
+                .on_edit(|s: &mut crate::TextEdit| s),
+        )
+    }
+    let mut rt = Runtime::new(crate::TextEdit::new(""), view, (200.0, 80.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let glyphs: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+    assert!(!glyphs.is_empty(), "placeholder should emit glyphs");
+    for g in &glyphs {
+        assert!(
+            g.rect[0] + g.rect[2] <= 120.0 * 2.0 + 2.0,
+            "placeholder glyph overflowed right edge: rect={:?}",
+            g.rect
+        );
+        assert!(
+            g.rect[1] + g.rect[3] <= 24.0 * 2.0 + 2.0,
+            "placeholder glyph wrapped/overflowed bottom edge: rect={:?}",
+            g.rect
+        );
+    }
+}

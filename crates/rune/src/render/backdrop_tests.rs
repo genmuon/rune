@@ -659,3 +659,13 @@ fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
     assert_eq!(renderer.backdrops.len(), count_before, "idle cooldown must not seed new backdrop formats");
     assert!(!renderer.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
 }
+
+#[test]
+fn a_backdrop_reach_copies_only_the_window_the_slot_reads() {
+    let mut slot = rect([10.0, 20.0, 30.0, 40.0], [0.0, 0.0, 0.0, 1.0]);
+    slot.params = [1.0, KIND_EFFECT, 0.0, 2.0];
+    assert_eq!(pass::backdrop_window(&slot, false), None, "no reach copies the whole target");
+    slot.params[0] = 1.0 + 8.0;
+    assert_eq!(pass::backdrop_window(&slot, false), Some([2.0, 12.0, 48.0, 68.0]));
+    assert_eq!(pass::backdrop_window(&slot, true), None, "a slot in a layer copies all of the layer");
+}

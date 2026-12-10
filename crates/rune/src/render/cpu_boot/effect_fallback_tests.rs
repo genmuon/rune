@@ -511,6 +511,7 @@ fn effect_slot_partial_eq_tracks_fallback_and_preserves_nan_payload() {
     let base = EffectSlot {
         bleed: 4.0,
         backdrop: true,
+        reach: 0.0,
         applies_opacity: false,
         data: [1.0, f32::from_bits(0x7fc0_1234), -0.5, 0.0],
         fallback: Some(EffectFallback {

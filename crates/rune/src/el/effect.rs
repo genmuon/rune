@@ -20,6 +20,8 @@ pub(crate) struct EffectSlot {
     pub bleed: f32,
     /// Asks for a backdrop copy (`El::effect_backdrop`).
     pub backdrop: bool,
+    /// Points past the rect the backdrop copy covers (`El::effect_backdrop_reach`; 0 = whole target).
+    pub reach: f32,
     /// The compositor applies `EffectSite::opacity` itself (`El::effect_applies_opacity`).
     pub applies_opacity: bool,
     /// The app's payload (`El::effect_data`).
@@ -33,6 +35,7 @@ impl PartialEq for EffectSlot {
     fn eq(&self, o: &Self) -> bool {
         self.bleed == o.bleed
             && self.backdrop == o.backdrop
+            && self.reach == o.reach
             && self.applies_opacity == o.applies_opacity
             && self.data.map(f32::to_bits) == o.data.map(f32::to_bits)
             && self.fallback == o.fallback
@@ -92,6 +95,15 @@ impl El {
     /// [`El::effect_applies_opacity(true)`](Self::effect_applies_opacity) is set.
     pub fn effect_backdrop(mut self, on: bool) -> Self {
         self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop = on;
+        self
+    }
+    /// Limits a backdrop copy (`Self::effect_backdrop(true)`) to the slot's rect grown by `pt`
+    /// points on every side, instead of copying the whole target. A `0.0` reach (the default) or a
+    /// slot inside an isolated layer copies the whole target. Makes the element an effect slot if
+    /// it isn't one yet.
+    pub fn effect_backdrop_reach(mut self, pt: f32) -> Self {
+        let reach = if pt.is_finite() { pt.max(0.0) } else { 0.0 };
+        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).reach = reach;
         self
     }
     /// Tell Rune that this effect slot's compositor applies `EffectSite::opacity` (and

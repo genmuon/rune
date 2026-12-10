@@ -631,40 +631,45 @@ impl RuntimeCore {
             // local pick callback does not suppress peer wakes for an outer shared update).
             let outer_live = std::mem::replace(&mut tx.live_only, false);
             let outer_local = std::mem::replace(&mut tx.local_only, false);
-            let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
-                crate::el::PickRead::Element { within, x, y, pick, f } => {
-                    let picked = this.element_at_within(within.as_deref(), x, y, pick);
-                    if let Some(f) = f.take() { f(app.states(), picked, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Stack { within, x, y, pick, f } => {
-                    if let Some(f) = f.take() { let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::TextOffset { key, x, y, f } => {
-                    if !this.paint.text_rows.is_empty() { this.fill_text_near(); }
-                    let offset = this.text_offset_at(&key, x, y);
-                    if let Some(f) = f.take() { f(app.states(), offset, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::TextLine { key, byte, f } => {
-                    let line = this.text_line(&key, byte);
-                    if let Some(f) = f.take() { f(app.states(), line, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Elements { f } => {
-                    if let Some(f) = f.take() { let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::FrameDamage { f } => {
-                    if let Some(f) = f.take() { let dmg = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), dmg, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Layout { key, f } => {
-                    if let Some(f) = f.take() { let rect = this.window_layout_now(&key); f(app.states(), rect, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Presented { key, f } => {
-                    if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::RevealCaret { key, f } => {
-                    if let Some(f) = f.take() { let rect = this.reveal_caret(&key); f(app.states(), rect, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Anchor { key, f } => {
-                    if let Some(f) = f.take() { let anchor = this.virtual_anchor(&key); f(app.states(), anchor, out); this.commit.dirty = true; }
+            let ok = self.run_guarded_handler(app, tx, |this, app, out| {
+                let ran = match read {
+                    crate::el::PickRead::Element { within, x, y, pick, f } => {
+                        let picked = this.element_at_within(within.as_deref(), x, y, pick);
+                        f.take().is_some_and(|f| { f(app.states(), picked, out); true })
+                    }
+                    crate::el::PickRead::Stack { within, x, y, pick, f } => {
+                        f.take().is_some_and(|f| { let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out); true })
+                    }
+                    crate::el::PickRead::TextOffset { key, x, y, f } => {
+                        if !this.paint.text_rows.is_empty() { this.fill_text_near(); }
+                        let offset = this.text_offset_at(&key, x, y);
+                        f.take().is_some_and(|f| { f(app.states(), offset, out); true })
+                    }
+                    crate::el::PickRead::TextLine { key, byte, f } => {
+                        let line = this.text_line(&key, byte);
+                        f.take().is_some_and(|f| { f(app.states(), line, out); true })
+                    }
+                    crate::el::PickRead::Elements { f } => {
+                        f.take().is_some_and(|f| { let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out); true })
+                    }
+                    crate::el::PickRead::FrameDamage { f } => {
+                        f.take().is_some_and(|f| { let dmg = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), dmg, out); true })
+                    }
+                    crate::el::PickRead::Layout { key, f } => {
+                        f.take().is_some_and(|f| { let rect = this.window_layout_now(&key); f(app.states(), rect, out); true })
+                    }
+                    crate::el::PickRead::Presented { key, f } => {
+                        f.take().is_some_and(|f| { let drawn = this.presented(&key); f(app.states(), drawn, out); true })
+                    }
+                    crate::el::PickRead::RevealCaret { key, f } => {
+                        f.take().is_some_and(|f| { let rect = this.reveal_caret(&key); f(app.states(), rect, out); true })
+                    }
+                    crate::el::PickRead::Anchor { key, f } => {
+                        f.take().is_some_and(|f| { let anchor = this.virtual_anchor(&key); f(app.states(), anchor, out); true })
+                    }
+                };
+                if ran && (!out.live_only || this.skip_view("a pick read")) {
+                    this.commit.dirty = true;
                 }
             });
             let stayed_local = tx.stays_local();

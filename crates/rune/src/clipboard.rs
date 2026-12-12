@@ -443,10 +443,7 @@ fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) -> bool {
             rt.primary_read_result(id, text);
             true
         }
-        Reply::CopyImage { id, result } => {
-            rt.copy_image_result(id, result);
-            true
-        }
+        Reply::CopyImage { id, result } => rt.copy_image_result(id, result),
         Reply::Formats { id, formats } => {
             rt.formats_result(id, formats);
             true
@@ -486,7 +483,7 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
         m.handle(Request::Write(copy, None));
         if let Some(rx) = copy_rx {
             for reply in rx.try_iter() {
-                drop(deliver(rt, reply));
+                let _ = deliver(rt, reply);
             }
         }
     }
@@ -497,44 +494,44 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
     let reads = pastes.chain(pending.reads.into_iter().map(Purpose::Read));
     for purpose in reads.collect::<Vec<_>>() {
         if let Some(reply) = m.answer(purpose) {
-            drop(deliver(rt, reply));
+            let _ = deliver(rt, reply);
         }
     }
     for id in pending.format_lists {
-        drop(deliver(
+        let _ = deliver(
             rt,
             Reply::Formats {
                 id,
                 formats: m.available_formats(),
             },
-        ));
+        );
     }
     for (id, mime) in pending.format_reads {
-        drop(deliver(
+        let _ = deliver(
             rt,
             Reply::FormatData {
                 id,
                 data: m.read_format(&mime),
             },
-        ));
+        );
     }
     for id in pending.primary_reads {
-        drop(deliver(
+        let _ = deliver(
             rt,
             Reply::PrimaryText {
                 id,
                 text: m.primary_text(),
             },
-        ));
+        );
     }
     for (id, mime) in pending.primary_format_reads {
-        drop(deliver(
+        let _ = deliver(
             rt,
             Reply::FormatData {
                 id,
                 data: m.read_primary_format(&mime),
             },
-        ));
+        );
     }
 }
 

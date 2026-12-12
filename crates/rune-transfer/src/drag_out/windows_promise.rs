@@ -53,6 +53,20 @@ pub fn file_contents_format() -> u16 {
     })
 }
 
+/// Private clipboard format advertised only by Rune's `PromiseDataObject` wrapper so Rune's Win32
+/// drop target can distinguish mixed `CF_HDROP` + promised-file drags from Windows Shell
+/// `IDataObject`s that redundantly synthesize `FileGroupDescriptorW` / `FileContents` alongside
+/// `CF_HDROP` for ordinary files on disk.
+pub fn rune_promise_marker_format() -> u16 {
+    static FMT: OnceLock<u16> = OnceLock::new();
+    // SAFETY: `wide(...)` returns a NUL-terminated UTF-16 string.
+    *FMT.get_or_init(|| unsafe {
+        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
+            super::windows::wide("Rune.PromisedFiles").as_ptr(),
+        ) as u16
+    })
+}
+
 /// Wraps an eager shell `IDataObject` with lazy virtual-file descriptors and streams for
 /// `promises`, delegating all other formats (drag image bits, drop descriptions, PNG, text,
 /// custom MIME types, and existing local files) to `inner`.
@@ -126,13 +140,21 @@ struct PromiseDataObject {
 
 impl PromiseDataObject {
     fn ensure_staging_dir(&self) -> std::io::Result<PathBuf> {
-        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = guard.as_ref() {
-            return Ok(dir.clone());
+        let existing = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(dir) = existing {
+            return Ok(dir);
         }
-        let dir = create_staging_dir()?;
-        *guard = Some(dir.clone());
-        Ok(dir)
+        let fresh = create_staging_dir()?;
+        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            let winner = existing.clone();
+            drop(guard);
+            std::fs::remove_dir_all(&fresh).ok();
+            return Ok(winner);
+        }
+        *guard = Some(fresh.clone());
+        drop(guard);
+        Ok(fresh)
     }
 
     fn materialize_index(&self, idx: usize) -> std::io::Result<PathBuf> {
@@ -146,18 +168,24 @@ impl PromiseDataObject {
     }
 
     fn cleanup_staging(&self) {
-        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = guard.as_ref()
-            && std::fs::remove_dir_all(dir).is_ok()
+        let dir = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(dir) = dir else { return };
+        if let Err(err) = std::fs::remove_dir_all(&dir)
+            && err.kind() != std::io::ErrorKind::NotFound
         {
-            *guard = None;
+            let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(dir);
+            }
         }
     }
 }
 
 impl Drop for PromiseDataObject {
     fn drop(&mut self) {
-        self.cleanup_staging();
+        if let Some(dir) = self.staging_dir.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }
 
@@ -170,8 +198,28 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
         let fmt = unsafe { &*pformatetcin };
         let desc_fmt = file_descriptor_format();
         let contents_fmt = file_contents_format();
+        let marker_fmt = rune_promise_marker_format();
 
-        if fmt.cfFormat == desc_fmt {
+        if marker_fmt != 0 && !self.promises.is_empty() && fmt.cfFormat == marker_fmt {
+            if fmt.dwAspect != DVASPECT_CONTENT.0 {
+                return Err(DV_E_DVASPECT.into());
+            }
+            if fmt.lindex != -1 {
+                return Err(DV_E_LINDEX.into());
+            }
+            if fmt.tymed & (TYMED_HGLOBAL.0 as u32) == 0 {
+                return Err(DV_E_TYMED.into());
+            }
+            let h = super::windows::hglobal(&[])
+                .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            return Ok(STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: h },
+                pUnkForRelease: ManuallyDrop::new(None),
+            });
+        }
+
+        if desc_fmt != 0 && fmt.cfFormat == desc_fmt {
             if fmt.dwAspect != DVASPECT_CONTENT.0 {
                 return Err(DV_E_DVASPECT.into());
             }
@@ -190,7 +238,7 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
             });
         }
 
-        if fmt.cfFormat == contents_fmt {
+        if contents_fmt != 0 && fmt.cfFormat == contents_fmt {
             if fmt.dwAspect != DVASPECT_CONTENT.0 {
                 return Err(DV_E_DVASPECT.into());
             }
@@ -240,7 +288,8 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
         }
         // SAFETY: caller passed a non-null `FORMATETC` per COM `IDataObject::QueryGetData`.
         let fmt = unsafe { &*pformatetc };
-        if fmt.cfFormat == file_descriptor_format() {
+        let marker_fmt = rune_promise_marker_format();
+        if marker_fmt != 0 && !self.promises.is_empty() && fmt.cfFormat == marker_fmt {
             if fmt.dwAspect != DVASPECT_CONTENT.0 {
                 return DV_E_DVASPECT;
             }
@@ -252,7 +301,21 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
             }
             return S_OK;
         }
-        if fmt.cfFormat == file_contents_format() {
+        let desc_fmt = file_descriptor_format();
+        if desc_fmt != 0 && fmt.cfFormat == desc_fmt {
+            if fmt.dwAspect != DVASPECT_CONTENT.0 {
+                return DV_E_DVASPECT;
+            }
+            if fmt.lindex != -1 {
+                return DV_E_LINDEX;
+            }
+            if fmt.tymed & (TYMED_HGLOBAL.0 as u32) == 0 {
+                return DV_E_TYMED;
+            }
+            return S_OK;
+        }
+        let contents_fmt = file_contents_format();
+        if contents_fmt != 0 && fmt.cfFormat == contents_fmt {
             if fmt.dwAspect != DVASPECT_CONTENT.0 {
                 return DV_E_DVASPECT;
             }
@@ -296,6 +359,7 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
         }
         let desc_fmt = file_descriptor_format();
         let contents_fmt = file_contents_format();
+        let marker_fmt = rune_promise_marker_format();
         let mut formats = vec![
             FORMATETC {
                 cfFormat: desc_fmt,
@@ -318,7 +382,10 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
             let mut fetched = 0u32;
             // SAFETY: `slot` is valid for 1 entry and `fetched` is a live local `u32`.
             while unsafe { inner_enum.Next(&mut slot, Some(&mut fetched)) } == S_OK && fetched == 1 {
-                if slot[0].cfFormat != desc_fmt && slot[0].cfFormat != contents_fmt {
+                if slot[0].cfFormat != desc_fmt
+                    && slot[0].cfFormat != contents_fmt
+                    && (marker_fmt == 0 || slot[0].cfFormat != marker_fmt)
+                {
                     formats.push(slot[0]);
                 }
             }
@@ -380,176 +447,5 @@ impl IDataObjectAsyncCapability_Impl for PromiseDataObject_Impl {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
-    use windows::Win32::System::Ole::{OleInitialize, ReleaseStgMedium};
-    use windows::Win32::UI::Shell::SHCreateDataObject;
-    use windows::core::Interface;
-
-    fn read_stream(stream: &IStream) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 256];
-        loop {
-            let mut read = 0u32;
-            // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
-            let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)) };
-            assert!(hr.is_ok(), "IStream::Read failed: {hr:?}");
-            if read == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..read as usize]);
-        }
-        out
-    }
-
-    #[test]
-    fn promised_data_object_advertises_descriptors_lazily_and_skips_writer_on_cancel() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_c = Arc::clone(&calls);
-        let p1 = PromisedFile::bytes("../../report.pdf", move || {
-            calls_c.fetch_add(1, Ordering::SeqCst);
-            Ok(b"pdf-bytes".to_vec())
-        })
-        .size_hint(9);
-        let p2 = PromisedFile::bytes("report.pdf", || Ok(b"second".to_vec()));
-
-        // SAFETY: in-process COM/OLE data object test (no window or clipboard interaction).
-        unsafe {
-            OleInitialize(None).ok();
-            let inner: IDataObject = SHCreateDataObject(None, None, None).expect("inner");
-            let data = wrap_with_promises(inner, vec![p1, p2]);
-
-            let desc_query = FORMATETC {
-                cfFormat: file_descriptor_format(),
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as u32,
-            };
-            assert_eq!(data.QueryGetData(&desc_query), S_OK);
-
-            let enumerator = data.EnumFormatEtc(DATADIR_GET.0 as u32).expect("enum");
-            let mut fmts = Vec::new();
-            let mut slot = [FORMATETC::default(); 1];
-            let mut fetched = 0u32;
-            while enumerator.Next(&mut slot, Some(&mut fetched)) == S_OK && fetched == 1 {
-                fmts.push(slot[0].cfFormat);
-            }
-            assert!(fmts.contains(&file_descriptor_format()));
-            assert!(fmts.contains(&file_contents_format()));
-
-            let mut stg = data.GetData(&desc_query).expect("FileGroupDescriptorW");
-            let h = stg.u.hGlobal.0;
-            let ptr = windows_sys::Win32::System::Memory::GlobalLock(h).cast::<u8>();
-            assert!(!ptr.is_null());
-            let count = u32::from_le_bytes(*(ptr.cast::<[u8; 4]>()));
-            assert_eq!(count, 2);
-            let mut fd0 = FILEDESCRIPTORW::default();
-            let mut fd1 = FILEDESCRIPTORW::default();
-            std::ptr::copy_nonoverlapping(
-                ptr.add(4),
-                (&raw mut fd0).cast::<u8>(),
-                size_of::<FILEDESCRIPTORW>(),
-            );
-            std::ptr::copy_nonoverlapping(
-                ptr.add(4 + size_of::<FILEDESCRIPTORW>()),
-                (&raw mut fd1).cast::<u8>(),
-                size_of::<FILEDESCRIPTORW>(),
-            );
-            windows_sys::Win32::System::Memory::GlobalUnlock(h);
-            ReleaseStgMedium(&mut stg);
-
-            let flags0 = { fd0.dwFlags };
-            let size0 = { fd0.nFileSizeLow };
-            assert_ne!(flags0 & (FD_FILESIZE.0 as u32), 0);
-            assert_eq!(size0, 9);
-            let name0_buf = { fd0.cFileName };
-            let name1_buf = { fd1.cFileName };
-            let n0_len = name0_buf.iter().position(|&u| u == 0).unwrap_or(260);
-            let n1_len = name1_buf.iter().position(|&u| u == 0).unwrap_or(260);
-            assert_eq!(String::from_utf16_lossy(&name0_buf[..n0_len]), "report.pdf");
-            assert_eq!(String::from_utf16_lossy(&name1_buf[..n1_len]), "report (2).pdf");
-
-            drop(data);
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "hover/cancel must never invoke writer");
-    }
-
-    #[test]
-    fn promised_data_object_streams_contents_once_and_reports_errors_and_async_state() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_c = Arc::clone(&calls);
-        let ok = PromisedFile::bytes("hello.txt", move || {
-            calls_c.fetch_add(1, Ordering::SeqCst);
-            Ok(b"hello windows".to_vec())
-        });
-        let err_count = Arc::new(AtomicUsize::new(0));
-        let err_count_c = Arc::clone(&err_count);
-        let bad = PromisedFile::new("bad.txt", |_| {
-            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
-        })
-        .on_error(move |_| {
-            err_count_c.fetch_add(1, Ordering::SeqCst);
-        });
-
-        // SAFETY: in-process COM/OLE data object test.
-        unsafe {
-            OleInitialize(None).ok();
-            let inner: IDataObject = SHCreateDataObject(None, None, None).expect("inner");
-            let data = wrap_with_promises(inner, vec![ok, bad]);
-
-            let async_cap: IDataObjectAsyncCapability = data.cast().expect("async capability");
-            assert!(async_cap.GetAsyncMode().expect("GetAsyncMode").as_bool());
-            assert!(!async_cap.InOperation().expect("InOperation").as_bool());
-            async_cap.StartOperation(None).expect("StartOperation");
-            assert!(async_cap.InOperation().expect("InOperation").as_bool());
-
-            let q0 = FORMATETC {
-                cfFormat: file_contents_format(),
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: 0,
-                tymed: TYMED_ISTREAM.0 as u32,
-            };
-            let mut stg = data.GetData(&q0).expect("GetData lindex 0");
-            let stream = stg.u.pstm.as_ref().expect("IStream");
-            assert_eq!(read_stream(stream), b"hello windows");
-            ReleaseStgMedium(&mut stg);
-
-            // Second GetData reuses the staged file without re-running the writer.
-            let mut stg2 = data.GetData(&q0).expect("GetData lindex 0 repeat");
-            let stream2 = stg2.u.pstm.as_ref().expect("IStream repeat");
-            assert_eq!(read_stream(stream2), b"hello windows");
-            ReleaseStgMedium(&mut stg2);
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-            // Failing item returns E_FAIL and invokes on_error once.
-            let q1 = FORMATETC { lindex: 1, ..q0 };
-            let err = match data.GetData(&q1) {
-                Err(err) => err,
-                Ok(mut stg) => {
-                    ReleaseStgMedium(&mut stg);
-                    panic!("failing promise must error");
-                }
-            };
-            assert_eq!(err.code(), E_FAIL);
-            assert_eq!(err_count.load(Ordering::SeqCst), 1);
-
-            // Out-of-range lindex returns DV_E_LINDEX.
-            let q_oob = FORMATETC { lindex: 2, ..q0 };
-            let err_oob = match data.GetData(&q_oob) {
-                Err(err) => err,
-                Ok(mut stg) => {
-                    ReleaseStgMedium(&mut stg);
-                    panic!("oob lindex must error");
-                }
-            };
-            assert_eq!(err_oob.code(), DV_E_LINDEX);
-
-            async_cap.EndOperation(S_OK, None, 0).expect("EndOperation");
-            assert!(!async_cap.InOperation().expect("InOperation after end").as_bool());
-        }
-    }
-}
+#[path = "windows_promise_tests.rs"]
+mod tests;

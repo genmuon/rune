@@ -67,6 +67,8 @@ mod cache_tests;
 mod clear;
 #[cfg(all(test, target_os = "macos"))]
 mod clear_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod compact_wide_color_tests;
 mod compute;
 #[cfg(all(test, target_os = "macos"))]
 mod compressed_tests;
@@ -107,6 +109,12 @@ mod resource;
 mod shader;
 #[cfg(test)]
 mod shader_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod shared_compressed_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod shared_lazy_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod shared_row_copy_tests;
 mod store;
 #[cfg(test)]
 mod store_tests;
@@ -147,7 +155,7 @@ pub fn raw_device(device: &wgpu::Device) -> Option<&ProtocolObject<dyn MTLDevice
 /// Stable per-device identity for this backend's `MetalDevice` (address of its shared state
 /// `Arc<Shared>`), distinct per live device even when two devices wrap the same system `MTLDevice`.
 pub fn device_identity(device: &wgpu::Device) -> Option<usize> {
-    device.as_custom::<MetalDevice>().map(|d| std::sync::Arc::as_ptr(&d.shared) as usize)
+    device.as_custom::<MetalDevice>().map(|d| std::sync::Arc::as_ptr(&d.shared).addr())
 }
 
 /// Before the passes `encoder` records next, the GPU waits until `event` reaches `value`
@@ -192,6 +200,19 @@ pub(crate) fn texture_is_valid(texture: &wgpu::Texture) -> bool {
     clear::texture_is_valid(texture)
 }
 
+/// Applies `-[MTLResource setPurgeableState:]` to `texture` when it belongs to Rune's native
+/// Metal backend, returning the previous purgeable state (or `None` for non-native/invalid
+/// textures).
+pub(crate) fn set_texture_purgeable(
+    texture: &wgpu::Texture,
+    state: crate::PurgeableState,
+) -> Option<crate::PurgeableState> {
+    let tex = texture.as_custom::<resource::MetalTexture>()?;
+    let raw = tex.raw.raw.as_ref()?;
+    let prev = objc2_metal::MTLResource::setPurgeableState(&**raw, state.to_mtl());
+    Some(crate::PurgeableState::from_mtl(prev))
+}
+
 /// A texture over `raw`, made on `raw_device`'s device and matching `desc`, which `owner` keeps valid.
 pub fn texture_from_raw(raw: Obj<dyn objc2_metal::MTLTexture>, desc: &wgpu::TextureDescriptor<'_>, owner: Owner) -> wgpu::Texture {
     wgpu::Texture::from_custom(resource::MetalTexture::from_raw(raw, desc, owner), desc)
@@ -220,6 +241,15 @@ pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8,
 #[doc(hidden)]
 pub fn builtin_misses() -> usize { builtin::misses() }
 
+/// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` on `device` when it
+/// belongs to Rune's native Metal backend (`Loaded -> Cold`), dropping the Metal object outside
+/// the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
+pub fn drop_builtin_shader_library(device: &wgpu::Device) -> bool {
+    device
+        .as_custom::<MetalDevice>()
+        .is_some_and(MetalDevice::drop_builtin_shader_library)
+}
+
 /// The wgpu features this backend can offer when supported by the `MTLDevice`: a compositor
 /// that wants others draws with wgpu unless the app or `RUNE_GPU_BACKEND` asked for this
 /// backend (`backend::wgpu_for`).
@@ -240,9 +270,114 @@ pub fn enabled() -> bool {
     crate::backend::current() == crate::GpuBackend::Metal
 }
 
+/// Whether `device` is this native Metal backend and allocates sampled textures in
+/// `MTLStorageMode::Shared` (physical Apple Silicon unified memory).
+pub fn uses_shared_textures(device: &wgpu::Device) -> bool {
+    device.as_custom::<MetalDevice>().is_some_and(|d| d.shared.shared_textures())
+}
+
+/// Process-wide count of `MTLBlitCommandEncoder` instances created on Rune's native Metal backend.
+pub fn blit_encoders_created() -> u64 {
+    submit::blit_encoders_created()
+}
+
+/// Per-device count of `MTLBlitCommandEncoder` instances created on `device` when it belongs to
+/// Rune's native Metal backend (0 otherwise).
+pub fn device_blit_encoders_created(device: &wgpu::Device) -> u64 {
+    device
+        .as_custom::<MetalDevice>()
+        .map_or(0, |d| d.shared.blit_encoders())
+}
+
+/// Returns `true` unless `texture` is a native Metal `Shared` texture currently referenced by
+/// an open encoder, finished command buffer, queued upload, or in-flight GPU submission.
+/// Never blocks or waits on the GPU.
+pub fn is_shared_texture_idle(texture: &wgpu::Texture) -> bool {
+    let Some(tex) = texture.as_custom::<resource::MetalTexture>() else {
+        return true;
+    };
+    if !tex.raw.is_shared() {
+        return true;
+    }
+    tex.raw
+        .uses
+        .as_ref()
+        .is_none_or(|u| u.load(std::sync::atomic::Ordering::Acquire) == 0)
+}
+
+/// Writes `data` into a disjoint, never-yet-sampled region of an Apple Silicon `Shared` texture
+/// directly via `replaceRegion`, without waiting on whole-texture in-flight GPU work or opening an
+/// `MTLBlitCommandEncoder` (#6505).
+///
+/// Caller guarantees no currently in-flight or recorded GPU command buffer samples any texel or
+/// block inside `[origin .. origin + size)` at `mip_level`. Returns `false` if `texture` is not
+/// a native Metal `Shared` texture, validation fails, or uninitialized lazy-clear state cannot be
+/// cleared safely without racing in-flight GPU work.
+pub fn write_shared_texture_disjoint(
+    texture: &wgpu::Texture,
+    mip_level: u32,
+    origin: wgpu::Origin3d,
+    data: &[u8],
+    layout: wgpu::TexelCopyBufferLayout,
+    size: wgpu::Extent3d,
+) -> bool {
+    let Some(tex) = texture.as_custom::<resource::MetalTexture>() else {
+        return false;
+    };
+    let Some(shared) = &tex.shared else {
+        return false;
+    };
+    if !tex.raw.is_valid() || !tex.raw.is_shared() {
+        return false;
+    }
+    let place = write_check::Place {
+        target: write_check::Target::of(&tex.raw),
+        usage: texture.usage(),
+        mip: mip_level,
+        aspect: wgpu::TextureAspect::All,
+        origin,
+    };
+    let span = match write_check::check_write(place, size, layout, data.len()) {
+        Ok(Some(span)) => span,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    if let Some(lazy) = &tex.raw.lazy_init
+        && lazy.has_uninit()
+    {
+        // Only zero uninitialized subresources when no command buffer references the texture yet.
+        if tex
+            .raw
+            .uses
+            .as_ref()
+            .is_some_and(|u| u.load(std::sync::atomic::Ordering::Acquire) != 0)
+        {
+            return false;
+        }
+        let range = encode::copy_range(&tex.raw, mip_level, origin, size);
+        let event = if encode::is_full_mip(&tex.raw, mip_level, origin, size) {
+            crate::lazy_init::Event::WriteFull(range)
+        } else {
+            crate::lazy_init::Event::WritePartial(range)
+        };
+        lazy.step_with(event, |effects| {
+            for effect in effects {
+                if let crate::lazy_init::Effect::ClearSubresource(sub) = effect {
+                    encode::zero_shared_subresource(shared, &tex.raw, sub);
+                }
+            }
+            encode::replace_texture(&tex.raw, mip_level, origin, data, span, size);
+        });
+        return true;
+    }
+    encode::replace_texture(&tex.raw, mip_level, origin, data, span, size);
+    true
+}
+
 pub fn instance() -> wgpu::Instance {
     rune_staging::set_direct(write_in_place);
     rune_staging::set_direct_texture_rect(write_texture_rect_in_place);
+    rune_staging::set_direct_copy_texture_rows(copy_texture_rows_in_place);
     wgpu::Instance::from_custom(MetalInstance)
 }
 
@@ -266,17 +401,19 @@ fn write_texture_rect_in_place(texture: &wgpu::Texture, x: u32, y: u32, width: u
     let Some(tex) = texture.as_custom::<resource::MetalTexture>() else { return false };
     let Some(shared) = &tex.shared else { return false };
     if !tex.raw.wait_idle(shared) { return false }
-    if let Some(lazy) = &tex.raw.lazy_init && lazy.has_uninit() {
-        encode::zero_shared_texture(&tex.raw);
-        let effects = lazy.step(crate::lazy_init::Event::WriteFull(crate::lazy_init::SubresourceRange {
-            base_mip: 0,
-            mips: tex.raw.mips,
-            base_layer: 0,
-            layers: tex.raw.layers,
-        }));
-        debug_assert!(effects.is_empty());
-    }
-    encode::replace_texture_rect(&tex.raw, x, y, width, height, data)
+    encode::replace_texture_rect(shared, &tex.raw, x, y, width, height, data)
+}
+
+/// Staging's in-place row copier for growing Apple Silicon `MTLStorageMode::Shared` image shelf
+/// textures: copies rows `0..rows` via `getBytes` + `replaceRegion` without `COPY_SRC` or
+/// opening an `MTLBlitCommandEncoder` (#3806, #6107).
+fn copy_texture_rows_in_place(src: &wgpu::Texture, dst: &wgpu::Texture, rows: u32) -> bool {
+    let Some(src_tex) = src.as_custom::<resource::MetalTexture>() else { return false };
+    let Some(dst_tex) = dst.as_custom::<resource::MetalTexture>() else { return false };
+    let (Some(src_shared), Some(dst_shared)) = (&src_tex.shared, &dst_tex.shared) else { return false };
+    if !src_tex.raw.is_shared() || !dst_tex.raw.is_shared() { return false }
+    if !src_tex.raw.wait_idle(src_shared) || !dst_tex.raw.wait_idle(dst_shared) { return false }
+    clear::copy_shared_texture_rows(&src_tex.raw, &dst_tex.raw, rows)
 }
 
 /// Whether Core Animation's `CAEDRMetadata` system tone-mapping metadata is available on this OS
@@ -295,6 +432,8 @@ pub fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<EdrMetadat
     surface::set_edr_metadata(surface, metadata.as_ref())
 }
 
+pub use crate::MetalTimeoutReason;
+
 /// Registers or clears a wake callback invoked off the main thread once a contended in-flight
 /// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
 ///
@@ -308,6 +447,73 @@ pub fn set_frame_slot_wake(
     };
     metal.set_pace_wake(wake.map(submit::PaceWake::new));
     true
+}
+
+/// Registers a ticketed wake callback whose active ticket is captured from `ticket` at arm time
+/// (`get_current_texture` backpressure) and passed directly to `wake` when the waiter fires.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+pub fn set_frame_slot_wake_ticketed(
+    surface: &wgpu::Surface<'_>,
+    ticket: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
+) -> bool {
+    let Some(metal) = surface.as_custom::<surface::MetalSurface>() else {
+        return false;
+    };
+    metal.set_pace_wake(Some(submit::PaceWake::ticketed(ticket, wake)));
+    true
+}
+
+/// Takes and clears the reason behind the most recent `Timeout` returned by `surface`'s
+/// `get_current_texture()`, returning `None` for non-native surfaces or non-timeout calls.
+pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
+    surface
+        .as_custom::<surface::MetalSurface>()
+        .and_then(surface::MetalSurface::take_last_timeout_reason)
+}
+
+/// Opts `surface` into (or out of) 4-byte extended-range `BGR10_XR*` drawables on the next
+/// `Surface::configure`. Returns `true` when `surface` belongs to Rune's native Metal backend.
+pub fn set_surface_compact_wide_color(surface: &wgpu::Surface<'_>, compact: bool) -> bool {
+    let Some(metal) = surface.as_custom::<surface::MetalSurface>() else {
+        return false;
+    };
+    metal.set_compact_wide_color(compact);
+    true
+}
+
+/// Active compact 4-byte `BGR10_XR*` pixel format on `surface`, or `None`.
+pub fn surface_compact_wide_color(surface: &wgpu::Surface<'_>) -> Option<crate::CompactWideColorFormat> {
+    surface
+        .as_custom::<surface::MetalSurface>()
+        .and_then(surface::MetalSurface::active_compact_wide_color)
+}
+
+/// Active compact 4-byte `BGR10_XR*` pixel format backing `texture`, or `None`.
+pub fn texture_compact_wide_color(texture: &wgpu::Texture) -> Option<crate::CompactWideColorFormat> {
+    texture
+        .as_custom::<resource::MetalTexture>()
+        .and_then(|t| format::compact_format_of_mtl(t.raw.mtl_format))
+}
+
+/// Whether `device` belongs to Rune's native Metal backend and supports 4-byte `BGR10_XR` /
+/// `BGR10_XR_sRGB` render targets (`MTLGPUFamily::Apple3+` on macOS 11+ / iOS 10+).
+pub fn supports_bgr10_xr(device: &wgpu::Device) -> bool {
+    device.as_custom::<MetalDevice>().is_some_and(|d| d.shared.supports_bgr10_xr)
+}
+
+/// Allocates a 2D single-sample 4-byte `BGR10_XR` / `BGR10_XR_sRGB` texture on Rune's native
+/// Metal backend matching `desc` (`desc.format` must be `Rgba16Float`). Returns `None` when
+/// `device` is not a native Metal `Apple3+` device or allocation fails.
+pub fn create_compact_wide_color_texture(
+    device: &wgpu::Device,
+    desc: &wgpu::TextureDescriptor<'_>,
+    compact: crate::CompactWideColorFormat,
+) -> Option<wgpu::Texture> {
+    let dev = device.as_custom::<MetalDevice>()?;
+    let tex = resource::MetalTexture::new_compact(&dev.shared, desc, compact)?;
+    Some(wgpu::Texture::from_custom(tex, desc))
 }
 
 /// The CAMetalLayer a surface of this backend presents into.
@@ -330,6 +536,8 @@ macro_rules! send_sync {
 pub(crate) use send_sync;
 
 /// What a call this backend doesn't implement says, naming the way back to wgpu.
+#[cold]
+#[inline(never)]
 fn unsupported_message(what: std::fmt::Arguments<'_>) -> String {
     format!("Rune's Metal backend doesn't support {what}; draw with wgpu instead: App::gpu_backend(GpuBackend::Wgpu) or RUNE_GPU_BACKEND=wgpu")
 }

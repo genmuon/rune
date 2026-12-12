@@ -27,14 +27,10 @@ fn parse_v2_methods_tree_diff_action_and_capture_save() {
         panic!("expected tree.diff");
     };
     match req.method {
-        Method::TreeDiff {
-            window,
-            since_revision,
-            allow_keys,
-        } => {
-            assert_eq!(window.as_deref(), Some("main"));
-            assert_eq!(since_revision, Some(4));
-            assert_eq!(allow_keys, vec!["submit"]);
+        Method::TreeDiff(m) => {
+            assert_eq!(m.window.as_deref(), Some("main"));
+            assert_eq!(m.since_revision, Some(4));
+            assert_eq!(m.allow_keys, vec!["submit"]);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -46,17 +42,11 @@ fn parse_v2_methods_tree_diff_action_and_capture_save() {
         panic!("expected action");
     };
     match req.method {
-        Method::Action {
-            revision,
-            target,
-            action,
-            await_frame,
-            ..
-        } => {
-            assert_eq!(revision, 7);
-            assert_eq!(target, ActionTarget::NodeId(3));
-            assert_eq!(action, SemanticAction::Click);
-            assert!(!await_frame);
+        Method::Action(m) => {
+            assert_eq!(m.revision, 7);
+            assert_eq!(m.target, ActionTarget::NodeId(3));
+            assert_eq!(m.action, SemanticAction::Click);
+            assert!(!m.await_frame);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -68,15 +58,10 @@ fn parse_v2_methods_tree_diff_action_and_capture_save() {
         panic!("expected custom action");
     };
     match req.method {
-        Method::Action {
-            target,
-            action,
-            custom_id,
-            ..
-        } => {
-            assert_eq!(target, ActionTarget::Key("card".into()));
-            assert_eq!(action, SemanticAction::Custom);
-            assert_eq!(custom_id.as_deref(), Some("archive"));
+        Method::Action(m) => {
+            assert_eq!(m.target, ActionTarget::Key("card".into()));
+            assert_eq!(m.action, SemanticAction::Custom);
+            assert_eq!(m.custom_id.as_deref(), Some("archive"));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -103,17 +88,11 @@ fn parse_v2_methods_tree_diff_action_and_capture_save() {
         panic!("expected capture.save");
     };
     match req.method {
-        Method::CaptureSave {
-            path,
-            max_bytes,
-            build_id,
-            allow_keys,
-            ..
-        } => {
-            assert_eq!(path, PathBuf::from("out.runecap"));
-            assert_eq!(max_bytes, DEFAULT_CAPTURE_MAX_BYTES);
-            assert_eq!(build_id.as_deref(), Some("dev-1"));
-            assert!(allow_keys.is_empty());
+        Method::CaptureSave(m) => {
+            assert_eq!(m.path, PathBuf::from("out.runecap"));
+            assert_eq!(m.max_bytes, DEFAULT_CAPTURE_MAX_BYTES);
+            assert_eq!(m.build_id.as_deref(), Some("dev-1"));
+            assert!(m.allow_keys.is_empty());
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -247,7 +226,10 @@ fn semantic_diff_and_stale_revision_action_rejection() {
         keys: vec!["secret-dynamic-key".into()],
     };
     tracker.observe(rt.core(), &allow_policy);
-    rt.update(|s, _| s.show_extra = false);
+    rt.update(|s, tx| {
+        s.show_extra = false;
+        tx.settle();
+    });
     rt.frame(1.0 / 60.0);
     tracker.observe(rt.core(), &allow_policy);
     rt.update(|s, _| s.show_extra = true);
@@ -338,6 +320,7 @@ fn capture_writer_persists_runecap_bytes_off_ui_thread() {
         };
         let out_path =
             std::env::temp_dir().join(format!("rune-capw-{}.runecap", std::process::id()));
+        std::fs::remove_file(&out_path).ok();
         let server = InspectServer::bind(&sock_path, true, Arc::new(|| {})).expect("bind");
         let writer = server.snap_writer().expect("writer");
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -381,6 +364,7 @@ fn capture_writer_persists_runecap_bytes_off_ui_thread() {
         assert_eq!(decoded.identity.presented_frame, 4);
         assert_eq!(decoded.identity.window_label, None);
         std::fs::remove_file(&out_path).ok();
+        drop(writer);
         drop(server);
         #[cfg(unix)]
         std::fs::remove_file(&sock_path).ok();

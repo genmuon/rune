@@ -209,7 +209,7 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
     {
         let rt = overlay.app.rt_mut();
         prepare_gpu_resources(renderer, gpu, rt, size, true);
-        renderer.next_instances(rt.paint_count(), overlay.looped.clone(), &rt.instances);
+        renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.clone(), rt.upload_prefix_proof(overlay.looped.is_some()), &rt.instances);
     }
     let encoder = create_frame_encoder(gpu);
     // On a loop-only frame, redraw only where the loop drew into the renderer's kept frame and
@@ -233,14 +233,15 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
                 instances_only: !overlay.prewarm && !whole,
             });
         }
+        let fade_stops = rt.fade_stops();
         let armed = !whole && overlay.looped.as_deref().is_some_and(|p| {
-            live.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas).is_ok()
+            live.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas, fade_stops).is_ok()
                 && renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, clear, size, live.config.format, copy_dst).is_ok()
         });
         if !armed {
             // Overlays only seed `Damage` for `can_patch_loop`; ordinary overlay frames draw whole,
             // so skip instance diffing here (`in_place = false`).
-            let _ = live.damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, false);
+            let _ = live.damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, fade_stops, false);
         }
     }
     RenderPrep::Ready(PreparedOverlayFrame {
@@ -371,6 +372,15 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
             overlay.core.note_frame_texture_released(overlay.app);
             frame::record_presented(overlay.prewarm);
             crate::render::gpu_events::presented();
+            if let (Some(renderer), Some(gpu)) = (overlay.core.renderer.as_mut(), overlay.core.gpu.as_ref())
+                && !gpu.is_lost()
+            {
+                if overlay.prewarm {
+                    renderer.warm_element_shaders(&gpu.device);
+                } else {
+                    renderer.warm_effects(&gpu.device);
+                }
+            }
             return crate::time::now();
         }
         Err(back) => back,
@@ -445,13 +455,17 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         layer.note_presented();
     }
     #[cfg(target_os = "windows")]
-    live.slot.presented();
+    live.slot.presented_surface(Some(&live.surface));
     frame::record_presented(overlay.prewarm);
     crate::render::gpu_events::presented();
-    if !overlay.prewarm && !gpu.is_lost() {
-        renderer.warm_effects(&gpu.device);
-        #[cfg(target_os = "linux")]
-        crate::render::flush_pipeline_cache_async(&gpu.device);
+    if !gpu.is_lost() {
+        if overlay.prewarm {
+            renderer.warm_element_shaders(&gpu.device);
+        } else {
+            renderer.warm_effects(&gpu.device);
+            #[cfg(target_os = "linux")]
+            crate::render::flush_pipeline_cache_async(&gpu.device);
+        }
     }
     // `frame` was consumed by `queue.present`: release texture tracking before post-present poll.
     overlay.core.note_frame_texture_released(overlay.app);

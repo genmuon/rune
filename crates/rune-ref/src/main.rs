@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::io::{BufWriter, Write};
+
 use rune_ref::{Frame, Scene, generate};
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -45,33 +47,53 @@ fn takes_value(arg: &str) -> bool {
     )
 }
 
-fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+/// Where `flag` stands in `args`, skipping each value-taking flag's value: the one walk both
+/// `flag_value` and `has_flag` share.
+fn flag_index(args: &[String], flag: &str) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == flag {
-            return args.get(i + 1).map(String::as_str);
+            return Some(i);
         }
         i += if takes_value(arg) { 2 } else { 1 };
     }
     None
 }
 
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.get(flag_index(args, flag)? + 1).map(String::as_str)
+}
+
 fn has_flag(args: &[String], flag: &str) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == flag {
-            return true;
-        }
-        i += if takes_value(arg) { 2 } else { 1 };
-    }
-    false
+    flag_index(args, flag).is_some()
 }
 
 fn parse_blame(xy: &str) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     let (x, y) = xy.split_once(',').ok_or("--blame expects x,y")?;
     Ok((x.parse()?, y.parse()?))
+}
+
+fn write_json_pretty_stdout<T: serde::Serialize>(
+    value: &T,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let stdout = std::io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn write_json_pretty_file<T: serde::Serialize>(
+    path: &str,
+    value: &T,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::fs::File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    writer.flush()?;
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -92,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         outputs.validate_blame(&scene)?;
         let report = scene.blame_pixel(x, y);
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        write_json_pretty_stdout(&report)?;
         return Ok(());
     }
     scene.validate()?;
@@ -105,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     frame.render(&scene);
     println!("blake3={}", frame.hash());
     if let Some(path) = outputs.save {
-        std::fs::write(path, serde_json::to_vec_pretty(&scene)?)?;
+        write_json_pretty_file(path, &scene)?;
     }
     if let Some((x, y)) = outputs.blame {
         match frame.blame(&scene, x, y) {
@@ -115,7 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some((x, y)) = outputs.inspect_pixel {
         let report = scene.blame_pixel(x, y);
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        write_json_pretty_stdout(&report)?;
     }
     if outputs.diff {
         #[cfg(not(feature = "gpu"))]
@@ -126,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tolerance = gpu.scene_tolerance(&scene);
             let actual = gpu.render(&scene);
             let report = rune_ref::compare(&scene, &frame, &actual, tolerance);
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            write_json_pretty_stdout(&report)?;
             if report.outlier_pixels > 0 {
                 return Err("GPU differs from reference".into());
             }

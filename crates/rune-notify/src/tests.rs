@@ -145,6 +145,24 @@ fn windows_toast_xml_strips_illegal_xml_1_0_chars() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn windows_toast_xml_with_images_emits_escaped_avatar_and_hero() {
+    let note = Notification::new("n-img", "Alice").body("Sent a photo");
+    let xml = windows::xml_with_images(
+        &note,
+        None,
+        Some("file:///C:/Users/A & B/\"av\"<1>.png"),
+        Some("file:///C:/Users/A & B/pic'2'>.jpg"),
+    );
+    assert!(xml.contains(
+        "<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"file:///C:/Users/A &amp; B/&quot;av&quot;&lt;1&gt;.png\"/>"
+    ));
+    assert!(xml.contains(
+        "<image placement=\"hero\" src=\"file:///C:/Users/A &amp; B/pic&apos;2&apos;&gt;.jpg\"/>"
+    ));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn windows_set_click_retention_clamps_and_restores_default() {
     let _exclusive = exclusive();
     assert_eq!(set_click_retention(0), 1);
@@ -259,6 +277,154 @@ fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
     })
     .join()
     .expect("STA thread panicked");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_mta_worker_isolates_caller_sta_and_uninitialized_threads() {
+    use ::windows::Win32::Foundation::{S_FALSE, S_OK};
+    use ::windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+    };
+
+    // 1. Fresh uninitialized thread (like startup before WebView2/wry OLE/STA init):
+    // dispatching WinRT work to the dedicated MTA worker must NOT initialize MTA on the calling
+    // thread, leaving it free to enter STA cleanly.
+    let worker_tid_1 = std::thread::spawn(|| {
+        let caller_tid = std::thread::current().id();
+        let worker_tid = windows::run_in_winrt_mta(move || {
+            let tid = std::thread::current().id();
+            assert_ne!(tid, caller_tid, "WinRT work must run on the dedicated MTA worker");
+            // SAFETY: verifies the dedicated worker thread already belongs to the MTA (`S_FALSE`)
+            // and immediately balances the temporary reference.
+            unsafe {
+                assert_eq!(
+                    CoInitializeEx(None, COINIT_MULTITHREADED),
+                    S_FALSE,
+                    "dedicated WinRT worker thread must hold a live MTA apartment"
+                );
+                CoUninitialize();
+            }
+            tid
+        })
+        .expect("WinRT MTA worker must execute task");
+
+        // SAFETY: dedicated fresh caller thread whose apartment must remain untouched so
+        // STA/OLE consumers can initialize STA cleanly (`S_OK`).
+        unsafe {
+            assert_eq!(
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED),
+                S_OK,
+                "caller thread must not have been forced into MTA"
+            );
+            CoUninitialize();
+        }
+        worker_tid
+    })
+    .join()
+    .expect("fresh caller thread panicked");
+
+    // 2. Already-STA thread (like an active UI thread): WinRT work runs on the same persistent
+    // MTA worker thread without perturbing or uninitializing the caller's STA apartment.
+    let worker_tid_2 = std::thread::spawn(|| {
+        let caller_tid = std::thread::current().id();
+        // SAFETY: dedicated thread with no prior COM init; balanced below.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+        }
+        let worker_tid = windows::run_in_winrt_mta(move || {
+            let tid = std::thread::current().id();
+            assert_ne!(tid, caller_tid);
+            tid
+        })
+        .expect("WinRT MTA worker must execute task from STA caller");
+
+        // SAFETY: verifies the caller's STA apartment is still active (`S_FALSE`) and has no
+        // leaked reference after balancing both STA refs.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            CoUninitialize();
+            CoUninitialize();
+            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_OK);
+            CoUninitialize();
+        }
+        worker_tid
+    })
+    .join()
+    .expect("STA caller thread panicked");
+
+    assert_eq!(
+        worker_tid_1, worker_tid_2,
+        "all WinRT calls must share the single persistent MTA worker thread"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_mta_worker_keeps_retained_winrt_toast_objects_valid_across_calls() {
+    use ::windows::Data::Xml::Dom::XmlDocument;
+    use ::windows::Foundation::TypedEventHandler;
+    use ::windows::UI::Notifications::ToastNotification;
+    use ::windows::Win32::Foundation::{S_FALSE, S_OK};
+    use ::windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
+    use ::windows::core::{HSTRING, IInspectable, Ref};
+
+    // Create and retain a real WinRT `ToastNotification` (plus `Activated` token) from an
+    // ephemeral uninitialized thread, mimicking `POSTED` retaining a toast after `post()`
+    // returns.
+    let (toast, token) = std::thread::spawn(|| {
+        windows::run_in_winrt_mta(|| -> ::windows::core::Result<(ToastNotification, i64)> {
+            let doc = XmlDocument::new()?;
+            doc.LoadXml(&HSTRING::from(
+                "<toast><visual><binding template=\"ToastGeneric\"><text>Hello</text></binding></visual></toast>",
+            ))?;
+            let toast = ToastNotification::CreateToastNotification(&doc)?;
+            toast.SetTag(&HSTRING::from("retained-tag"))?;
+            toast.SetGroup(&HSTRING::from("rune"))?;
+            let token = toast.Activated(&TypedEventHandler::new(
+                move |_sender: Ref<ToastNotification>, _args: Ref<IInspectable>| Ok(()),
+            ))?;
+            Ok((toast, token))
+        })
+        .expect("WinRT MTA worker must execute")
+        .expect("creating WinRT ToastNotification inside persistent MTA must succeed")
+    })
+    .join()
+    .expect("producer thread panicked");
+
+    // After the producer thread exits, a separate STA thread inspects, detaches, and drops the
+    // retained `ToastNotification` through the same live MTA without tearing down COM or
+    // perturbing its STA apartment.
+    std::thread::spawn(move || {
+        // SAFETY: dedicated thread entering STA; balanced below.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+        }
+        let (tag, group) = windows::run_in_winrt_mta(
+            move || -> ::windows::core::Result<(String, String)> {
+                let tag = toast.Tag()?.to_string_lossy();
+                let group = toast.Group()?.to_string_lossy();
+                toast.RemoveActivated(token)?;
+                drop(toast);
+                Ok((tag, group))
+            },
+        )
+        .expect("WinRT MTA worker must execute")
+        .expect("retained ToastNotification must remain valid across calls");
+        assert_eq!(tag, "retained-tag");
+        assert_eq!(group, "rune");
+
+        // SAFETY: verifies STA remains active (`S_FALSE`) and balances both refs cleanly.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            CoUninitialize();
+            CoUninitialize();
+        }
+    })
+    .join()
+    .expect("consumer STA thread panicked");
 }
 
 #[cfg(target_os = "macos")]
@@ -522,4 +688,130 @@ fn macos_request_permission_requests_alert_and_badge_and_maps_result() {
         assert_eq!(rx.recv(), Ok(expected));
         assert_eq!(SEEN_OPTIONS.load(Ordering::SeqCst), mac::auth_options(false));
     }
+}
+
+#[test]
+fn pending_generations_remove_cancels_inflight_post() {
+    let mut pending = dispatch::PendingGenerations::default();
+    let seq_a = pending.post("notif-a");
+    let seq_b = pending.post("notif-b");
+    assert!(pending.is_current("notif-a", seq_a));
+    assert!(pending.is_current("notif-b", seq_b));
+
+    pending.remove("notif-a");
+    assert!(!pending.is_current("notif-a", seq_a));
+    assert!(!pending.complete("notif-a", seq_a));
+    assert!(pending.is_current("notif-b", seq_b));
+    assert!(pending.complete("notif-b", seq_b));
+    assert_eq!(pending.len(), 0);
+}
+
+#[test]
+fn pending_generations_newer_post_supersedes_earlier_for_same_id() {
+    let mut pending = dispatch::PendingGenerations::default();
+    let seq1 = pending.post("notif-1");
+    let seq2 = pending.post("notif-1");
+    assert_ne!(seq1, seq2);
+    assert!(!pending.is_current("notif-1", seq1));
+    assert!(pending.is_current("notif-1", seq2));
+
+    // Stale callback #1 is rejected without disturbing #2.
+    assert!(!pending.complete("notif-1", seq1));
+    assert!(pending.is_current("notif-1", seq2));
+    // Newer callback #2 is admitted once and then cleared.
+    assert!(pending.complete("notif-1", seq2));
+    assert!(!pending.is_current("notif-1", seq2));
+    assert!(!pending.complete("notif-1", seq2));
+    assert_eq!(pending.len(), 0);
+}
+
+#[test]
+fn pending_generations_post_after_remove_allows_new_while_old_stays_cancelled() {
+    let mut pending = dispatch::PendingGenerations::default();
+    let seq1 = pending.post("notif-repost");
+    pending.remove("notif-repost");
+    let seq3 = pending.post("notif-repost");
+
+    assert_ne!(seq1, seq3);
+    assert!(!pending.is_current("notif-repost", seq1));
+    assert!(!pending.complete("notif-repost", seq1));
+    assert!(pending.is_current("notif-repost", seq3));
+    assert!(pending.complete("notif-repost", seq3));
+    assert_eq!(pending.len(), 0);
+}
+
+#[test]
+fn pending_generations_stays_bounded_under_many_unique_and_repeated_ids() {
+    let mut pending = dispatch::PendingGenerations::default();
+    let total = dispatch::PENDING_GENERATIONS_MAX * 8;
+    let mut seqs = Vec::with_capacity(total);
+    for i in 0..total {
+        let id = format!("unique-{i}");
+        let seq = pending.post(&id);
+        seqs.push((id, seq));
+        assert!(pending.len() <= dispatch::PENDING_GENERATIONS_MAX);
+    }
+    assert_eq!(pending.len(), dispatch::PENDING_GENERATIONS_MAX);
+
+    let evicted = total - dispatch::PENDING_GENERATIONS_MAX;
+    for (id, seq) in &seqs[..evicted] {
+        assert!(!pending.is_current(id, *seq), "evicted generation {id} must not be current");
+    }
+    for (id, seq) in &seqs[evicted..] {
+        assert!(pending.is_current(id, *seq), "recent generation {id} must stay current");
+    }
+
+    // Repeated posts for a single ID never grow the tracker past one entry.
+    let mut single = dispatch::PendingGenerations::new(4);
+    let mut last = 0;
+    for _ in 0..2048 {
+        last = single.post("same-id");
+        assert_eq!(single.len(), 1);
+    }
+    assert!(single.is_current("same-id", last));
+    assert!(single.complete("same-id", last));
+    assert_eq!(single.len(), 0);
+}
+
+#[test]
+fn notification_group_and_urgency_defaults_and_builder_methods() {
+    let default_note = Notification::new("n-1", "Hello");
+    assert_eq!(default_note.group, None);
+    assert_eq!(default_note.urgency, Urgency::Normal);
+
+    let grouped = default_note
+        .clone()
+        .group("channel:builds")
+        .urgency(Urgency::TimeSensitive);
+    assert_eq!(grouped.group.as_deref(), Some("channel:builds"));
+    assert_eq!(grouped.urgency, Urgency::TimeSensitive);
+
+    // Passing an empty group string clears the group.
+    let cleared = grouped.group("").urgency(Urgency::Low);
+    assert_eq!(cleared.group, None);
+    assert_eq!(cleared.urgency, Urgency::Low);
+
+    let critical = Notification::new("n-2", "Outage").urgency(Urgency::Critical);
+    assert_eq!(critical.urgency, Urgency::Critical);
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+#[test]
+fn apple_interruption_level_maps_all_urgency_variants() {
+    assert_eq!(model::un_interruption_level(Urgency::Low), 0);
+    assert_eq!(model::un_interruption_level(Urgency::Normal), 1);
+    assert_eq!(model::un_interruption_level(Urgency::TimeSensitive), 2);
+    assert_eq!(model::un_interruption_level(Urgency::Critical), 3);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn unavailable_process_returns_empty_delivered_and_ignores_remove_group() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    delivered(move |list| {
+        tx.send(list).ok();
+    });
+    assert_eq!(rx.recv(), Ok(Vec::new()));
+    remove_group("chat-1");
+    remove_group("");
 }

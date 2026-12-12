@@ -15,6 +15,7 @@ use super::windows::HostedWindow;
 
 impl HostedWindow {
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
     pub(crate) fn from_shared_spec<S: 'static>(
         mut spec: SharedWindowSpec<S>,
         shared_state: Rc<SharedState<S>>,
@@ -103,6 +104,7 @@ impl HostedWindow {
             on_clipboard_change: None,
             on_open_url: None,
             on_open_files: None,
+            on_share: None,
             on_services: Default::default(),
             settle_ready: None,
         });

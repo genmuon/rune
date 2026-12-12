@@ -12,12 +12,14 @@ mod charts;
 mod dock;
 mod donut;
 mod export;
+mod fast_paths;
 mod format;
 mod layout_full;
 mod layout_tape;
 mod lifecycle;
 mod memory_section;
 mod observer;
+mod pace;
 mod ring;
 mod sections;
 mod snapshot;
@@ -25,12 +27,21 @@ mod sparkline;
 mod stage_section;
 mod state;
 mod theme;
+mod waterfall;
 mod widgets;
 
+#[cfg(test)]
+mod dock_tests;
+#[cfg(test)]
+mod fast_paths_tests;
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
 mod ui_tests;
+#[cfg(test)]
+mod waterfall_tests;
 
 pub use charts::ChartOpts;
 pub use charts::PerfChartKind;
@@ -46,6 +57,10 @@ pub use export::DEFAULT_PANEL_TITLE;
 pub use export::SUMMARY_SCHEMA_VERSION;
 pub use export::format_summary_json;
 pub use export::format_summary_text;
+pub use fast_paths::format_remount_fast_path;
+pub use fast_paths::format_remount_fast_path_help;
+pub use fast_paths::format_upload_fast_path;
+pub use fast_paths::format_upload_fast_path_help;
 pub use format::capture_label;
 pub use format::format_1;
 pub use format::format_2;
@@ -138,7 +153,7 @@ use std::rc::Rc;
 use rune::{Cx, El, Tx, el};
 
 use crate::stages::stage_name_by_index;
-use crate::{Control, HostSpanSummary, HostSpanTable};
+use crate::{Control, FastPathsReport, HostSpanSummary, HostSpanTable};
 
 /// Action intent returned to the host application when a user activates a control in [`PerfPanel`].
 ///
@@ -278,6 +293,9 @@ pub struct PerfPanel<'a> {
     title: &'a str,
     theme: Option<PerfTheme>,
     attribution: PerfAttribution<'a>,
+    fast_paths: Option<Option<FastPathsReport>>,
+    renderer_override: Option<rune::RendererKind>,
+    display_hz_override: Option<f64>,
     export_enabled: bool,
     export_busy: bool,
     viewport: Option<[f32; 2]>,
@@ -297,6 +315,9 @@ impl<'a> PerfPanel<'a> {
                 spans: &[],
                 gauges: &[],
             },
+            fast_paths: None,
+            renderer_override: None,
+            display_hz_override: None,
             export_enabled: true,
             export_busy: false,
             viewport: None,
@@ -330,6 +351,29 @@ impl<'a> PerfPanel<'a> {
         self
     }
 
+    /// Overrides the fast-path counter aggregate (retained for API compatibility; fast-path
+    /// counters remain in structured trace exports and public formatters).
+    #[inline]
+    pub const fn fast_paths(mut self, fast_paths: Option<FastPathsReport>) -> Self {
+        self.fast_paths = Some(fast_paths);
+        self
+    }
+
+    /// Overrides the active renderer chip (`GPU` / `CPU`); defaults to `cx.renderer_kind()`.
+    #[inline]
+    pub const fn renderer(mut self, renderer: rune::RendererKind) -> Self {
+        self.renderer_override = Some(renderer);
+        self
+    }
+
+    /// Overrides the display refresh rate (Hz) used for refresh-anchored display pace and vsync
+    /// budget reference lines; defaults to live `FrameEncoded::refresh_hz` or `60 Hz`.
+    #[inline]
+    pub const fn display_hz(mut self, display_hz: f64) -> Self {
+        self.display_hz_override = Some(display_hz);
+        self
+    }
+
     /// Shows or hides the trace export button (defaults to `true`).
     #[inline]
     pub const fn export_enabled(mut self, enabled: bool) -> Self {
@@ -346,7 +390,7 @@ impl<'a> PerfPanel<'a> {
 
     /// Overrides the responsive layout reference viewport `(width, height)` in logical points.
     /// Defaults to `cx.window_size()`. Non-positive or non-finite components are treated as
-    /// unspecified (keeping default `224 pt` [`PerfLayout::BottomFull`] height and disabling
+    /// unspecified (keeping default `166 pt` [`PerfLayout::BottomFull`] height and disabling
     /// auto-compact collapse along that axis).
     #[inline]
     pub const fn viewport(mut self, width: f32, height: f32) -> Self {
@@ -368,14 +412,19 @@ impl<'a> PerfPanel<'a> {
     /// (for example `"Ctrl+Shift+F3"` -> `"Hide performance monitor (Ctrl+Shift+F3)"`).
     /// Empty or whitespace-only hints are ignored.
     pub fn close_shortcut_hint(mut self, hint: impl Into<Cow<'a, str>>) -> Self {
-        let cow = hint.into();
-        let trimmed = cow.trim();
-        self.close_shortcut_hint = if trimmed.is_empty() {
-            None
-        } else if trimmed.len() == cow.len() {
-            Some(cow)
-        } else {
-            Some(Cow::Owned(trimmed.to_owned()))
+        self.close_shortcut_hint = match hint.into() {
+            // A borrowed hint re-borrows its trimmed slice: no copy even when it had padding.
+            Cow::Borrowed(s) => Some(s.trim()).filter(|t| !t.is_empty()).map(Cow::Borrowed),
+            Cow::Owned(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() == s.len() {
+                    Some(Cow::Owned(s))
+                } else {
+                    Some(Cow::Owned(trimmed.to_owned()))
+                }
+            }
         };
         self
     }
@@ -413,10 +462,39 @@ impl<'a> PerfPanel<'a> {
         let theme = self
             .theme
             .unwrap_or_else(|| PerfTheme::for_dark(cx.system_dark()));
+        let _ = self.fast_paths;
         let live_bars = self.state.allows_live_bars();
         let observer = self.state.observer();
-        let budget_ms = observer.budget_ms();
-        let view_ctx = PanelViewCtx {
+        let renderer_kind = self.renderer_override.unwrap_or_else(|| cx.renderer_kind());
+        let display_hz = self
+            .display_hz_override
+            .filter(|hz| hz.is_finite() && *hz > 0.0)
+            .or_else(|| self.state.display_hz());
+        let pace = pace::compute_display_pace(
+            display_hz,
+            snapshot.window.latency.count,
+            snapshot.window.latency.p95,
+        );
+        let budget_ms = pace.vsync_ms as f32;
+        let stage_mode = self.state.stage_mode();
+        let published_spans = self.state.published_host_spans();
+        let has_host_span_table = published_spans.is_some_and(|ps| ps.has_table);
+        let (resolved_spans, host_spans_top_system): (
+            &[PerfSpanEntry<'_>],
+            Option<(&'static str, u32)>,
+        ) = match (stage_mode, published_spans) {
+            // Live monitor with registered host spans: Spike mode strictly uses the active spike
+            // frame's exact sequence attribution without falling back to avg or recent spans.
+            (StageMode::Spike, Some(ps)) => (&ps.spike_spans, ps.spike_top_system),
+            (StageMode::Avg, Some(ps)) if !self.attribution.spans.is_empty() => {
+                (self.attribution.spans, ps.avg_top_system)
+            }
+            (StageMode::Avg, Some(ps)) => (&ps.avg_spans, ps.avg_top_system),
+            (_, None) => (self.attribution.spans, None),
+        };
+        let action_sink = self.state.action_sink();
+        action_sink.set(on_action);
+        let view_ctx: PanelViewCtx<'_, S> = PanelViewCtx {
             title: self.title,
             theme,
             pub_rev: self.state.pub_rev(),
@@ -424,15 +502,22 @@ impl<'a> PerfPanel<'a> {
             observer,
             budget_ms,
             live_bars,
-            stage_mode: self.state.stage_mode(),
+            stage_mode,
+            renderer_kind,
+            pace,
             attribution: self.attribution,
+            resolved_spans,
+            host_spans_top_system,
+            has_host_span_table,
             export_enabled: self.export_enabled,
             export_busy: self.export_busy,
             viewport,
             avail_height: avail_h,
+            saved_layout,
             forced_compact,
             close_shortcut_hint: self.close_shortcut_hint.as_deref(),
-            on_action: Rc::new(on_action),
+            on_action: action_sink,
+            _state: std::marker::PhantomData,
         };
         match effective_layout {
             PerfLayout::BottomTape => layout_tape::render_bottom_tape(&view_ctx),
@@ -444,7 +529,8 @@ impl<'a> PerfPanel<'a> {
 }
 
 pub(crate) use widgets::{
-    PanelViewCtx, capture_controls, chart_el, chart_tray, export_icon_button, f32_canon_bits,
-    freeze_icon_button, ghost_button, h_rule, hash_gauges, hash_spans, led_dot,
-    pinned_card_controls, sep_dot, slot_action_link, v_rule,
+    PanelViewCtx, bottom_dock_width, chart_el, chart_tray, export_icon_button, f32_canon_bits,
+    f64_canon_bits, frame_footer_controls, freeze_icon_button, ghost_button, h_rule, hash_gauges,
+    hash_spans, pinned_bottom_dock, pinned_right_dock, right_full_dock_width, sep_dot, v_rule,
+    v_rule_h,
 };

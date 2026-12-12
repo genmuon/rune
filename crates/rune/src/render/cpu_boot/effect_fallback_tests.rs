@@ -54,7 +54,7 @@ fn render_cpu_el<F: Fn() -> El + 'static>(build: F, size: (u32, u32), scale: f32
 
 #[test]
 fn layout_sizes_and_abi_packing_invariants() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<Instance>(), 128);
 
@@ -521,6 +521,7 @@ fn effect_slot_partial_eq_tracks_fallback_and_preserves_nan_payload() {
         }),
     };
     assert_eq!(base, base, "NaN-packed effect_data with same fallback stays equal");
+    assert_ne!(base, EffectSlot { reach: 4.0, ..base });
 
     let diff_fill = EffectSlot {
         fallback: Some(EffectFallback { fill: srgb(99, 20, 30, 255), ..base.fallback.unwrap() }),

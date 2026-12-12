@@ -3,6 +3,7 @@
 //! `@rune/signal`, host bindings, and the loaded entry module.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashSet, hash_map::Entry};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -21,21 +22,78 @@ use crate::ui::view::{view_handler, view_memo};
 use crate::workers::Shared;
 use crate::{Completer, Data, ErrorKind, LogLevel, ScriptError};
 
-const PRELUDE: &str = include_str!("prelude.js");
+const PRELUDE_PSBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.psbc"));
 
-/// Base `psychoscript::Runtime` holding `prelude.js` as a precompiled boot module.
+static PRELUDE_BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
+static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime>>> =
+    OnceLock::new();
+
+/// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`
+/// and cached `psychoscript::Runtime` configurations (`PRELUDE_BASE`, `RUNTIME_CACHE`, and
+/// `bridge`'s `RUNTIME_CACHE`), deduplicating shared `Arc` allocations against `seen_shared` using
+/// the same pointer keys as [`Script::allocated_bytes_dedup`](crate::Script::allocated_bytes_dedup)
+/// and [`Script::host_retained_bytes_dedup`](crate::Script::host_retained_bytes_dedup).
+///
+/// Read-only: never initializes any process-wide runtime or `BootImage` cache eagerly, never
+/// boots a probe VM, and returns `0` when no runtime cache has been initialized yet.
+#[must_use]
+pub fn boot_image_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usize {
+    let mut bytes = 0usize;
+    if let Some(base) = PRELUDE_BASE.get() {
+        match base {
+            Ok(base_rt) => {
+                bytes = bytes.saturating_add(base_rt.retained_bytes_dedup(seen_shared));
+            }
+            Err(msg) => {
+                if seen_shared.insert(std::ptr::from_ref(msg).addr()) {
+                    bytes = bytes.saturating_add(msg.capacity());
+                }
+            }
+        }
+    }
+    if let Some(cache) = RUNTIME_CACHE.get()
+        && let Some(map) = crate::bridge::try_lock_unpoisoned(cache)
+    {
+        if seen_shared.insert(std::ptr::from_ref(cache).addr()) {
+            let entry_bytes = std::mem::size_of::<((u64, u64), psychoscript::Runtime)>() + 1;
+            bytes = bytes.saturating_add(map.capacity().saturating_mul(entry_bytes));
+        }
+        for rt in map.values() {
+            bytes = bytes.saturating_add(rt.retained_bytes_dedup(seen_shared));
+        }
+    }
+    bytes.saturating_add(crate::bridge::cached_runtimes_retained_bytes_dedup(
+        seen_shared,
+    ))
+}
+
+/// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`
+/// and cached `psychoscript::Runtime` configurations, even when zero
+/// [`Script`](crate::Script) VMs are currently live.
+///
+/// Delegates to [`boot_image_retained_bytes_dedup`] with a fresh `HashSet`. When summing across
+/// live or prewarmed scripts, share one `seen_shared` set between
+/// [`boot_image_retained_bytes_dedup`],
+/// [`Script::allocated_bytes_dedup`](crate::Script::allocated_bytes_dedup), and
+/// [`Script::host_retained_bytes_dedup`](crate::Script::host_retained_bytes_dedup) so shared
+/// `BootImage` prototypes are counted once.
+#[must_use]
+pub fn boot_image_retained_bytes() -> usize {
+    let mut seen_shared = HashSet::new();
+    boot_image_retained_bytes_dedup(&mut seen_shared)
+}
+
+/// Base `psychoscript::Runtime` holding `prelude.js` as a build-time precompiled boot module.
 ///
 /// Cloning this base and applying per-script [`Limits`] preserves the shared `BootImage` cache
-/// inside `psychoscript::Runtime`, so `prelude.js` is compiled once per process, its lazy
-/// built-in `console` slot is retired once at boot, and all VMs share its immutable
-/// `Arc<FuncProto>` bytecode while instantiating mutable prelude objects per VM above
-/// `snapshot_base.heap`.
+/// inside `psychoscript::Runtime`, so `prelude.psbc` is decoded once per process without invoking
+/// the JavaScript compiler, its lazy built-in `console` slot is retired once at boot, and all VMs
+/// share its immutable `Arc<FuncProto>` bytecode while instantiating mutable prelude objects per
+/// VM above `snapshot_base.heap`.
 fn prelude_base_runtime() -> Result<&'static psychoscript::Runtime, ScriptError> {
-    static BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
-    match BASE.get_or_init(|| {
-        let compiled = psychoscript::Runtime::make()
-            .compile_module(PRELUDE, "=rune-psychoscript")
-            .map_err(|d| d.message_lossy())?;
+    match PRELUDE_BASE.get_or_init(|| {
+        let compiled = psychoscript::CompiledModule::from_bytes(PRELUDE_PSBC)
+            .map_err(|err| format!("failed to decode embedded prelude.psbc: {err}"))?;
         Ok(psychoscript::Runtime::make().boot_modules([compiled]))
     }) {
         Ok(rt) => Ok(rt),
@@ -47,10 +105,9 @@ fn prelude_runtime(
     memory_limit: usize,
     slice_ms: u64,
 ) -> Result<psychoscript::Runtime, ScriptError> {
-    static CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime>>> = OnceLock::new();
     let max_heap_bytes = memory_limit.max(1) as u64;
     let slice_ms = slice_ms.max(1);
-    let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+    let cache = RUNTIME_CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
     {
         let map = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rt) = map.get(&(max_heap_bytes, slice_ms)) {
@@ -63,11 +120,21 @@ fn prelude_runtime(
         slice_ms: Some(slice_ms),
         ..Default::default()
     });
-    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 64 {
-        map.clear();
-    }
-    Ok(map.entry((max_heap_bytes, slice_ms)).or_insert(rt).clone())
+    let (cached, evicted, unused_rt) = {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let evicted = (map.len() >= 64).then(|| std::mem::take(&mut *map));
+        match map.entry((max_heap_bytes, slice_ms)) {
+            Entry::Occupied(entry) => (entry.get().clone(), evicted, Some(rt)),
+            Entry::Vacant(entry) => {
+                let cloned = rt.clone();
+                entry.insert(rt);
+                (cloned, evicted, None)
+            }
+        }
+    };
+    drop(evicted);
+    drop(unused_rt);
+    Ok(cached)
 }
 
 pub(crate) struct Vm {
@@ -79,6 +146,7 @@ pub(crate) struct Vm {
     pub(crate) last_reduced_motion: Cell<Option<bool>>,
     pub(crate) templates: Rc<RefCell<crate::ui::Templates>>,
     pub(crate) colors: Rc<RefCell<crate::ui::ColorCache>>,
+    pub(crate) env_cache: RefCell<Option<Rc<crate::ui::Env>>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     pub(crate) run_task: FnHandle,
     dispose_abort: FnHandle,
@@ -404,6 +472,46 @@ impl Base {
     pub(crate) fn abort_dispose(&mut self, reason: &str) -> Vec<ScriptError> {
         abort_dispose_session(&mut self.session, self.dispose_abort, reason)
     }
+
+    /// Lower-bound Rust-heap bytes retained by this prewarmed spare VM (session slabs and
+    /// shared `Arc`s deduplicated via `seen_shared`, plus host module and signal lookup tables).
+    pub(crate) fn retained_bytes(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+        let alloc = self.session.allocated_bytes_dedup(seen_shared);
+        let mut bytes = alloc
+            .total()
+            .saturating_add(self.session.host_retained_bytes(seen_shared));
+        if seen_shared.insert(Rc::as_ptr(&self.modules) as usize) {
+            bytes = bytes.saturating_add(
+                RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, ValHandle>>>(),
+            );
+            if let Ok(m) = self.modules.try_borrow() {
+                bytes = bytes
+                    .saturating_add(
+                        m.capacity()
+                            .saturating_mul(std::mem::size_of::<(String, ValHandle)>() + 1),
+                    )
+                    .saturating_add(m.keys().map(String::capacity).sum::<usize>());
+            }
+        }
+        if seen_shared.insert(Rc::as_ptr(&self.signals) as usize) {
+            bytes = bytes.saturating_add(
+                RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, FnHandle>>>(),
+            );
+            if let Ok(s) = self.signals.try_borrow() {
+                bytes = bytes
+                    .saturating_add(
+                        s.capacity()
+                            .saturating_mul(std::mem::size_of::<(String, FnHandle)>() + 1),
+                    )
+                    .saturating_add(s.keys().map(String::capacity).sum::<usize>());
+            }
+        }
+        bytes
+    }
 }
 
 fn abort_dispose_session(
@@ -457,6 +565,7 @@ impl Vm {
             last_reduced_motion: Cell::new(None),
             templates: Rc::default(),
             colors: Rc::default(),
+            env_cache: RefCell::new(None),
             signals,
             run_task,
             dispose_abort,
@@ -554,7 +663,7 @@ impl Vm {
         *self.module.borrow()
     }
 
-    /// Shrinks host-side per-VM caches and lookup tables with 2× hysteresis.
+    /// Shrinks host-side per-VM caches and lookup tables with 2× hysteresis (and to 0 when empty).
     pub(crate) fn trim_host_tables(&self, dark: bool, reduced_motion: bool) {
         if let Ok(mut templates) = self.templates.try_borrow_mut() {
             templates.trim(dark, reduced_motion);
@@ -562,12 +671,43 @@ impl Vm {
         if let Ok(mut colors) = self.colors.try_borrow_mut() {
             colors.trim();
         }
+        if let Ok(mut env) = self.env_cache.try_borrow_mut() {
+            *env = None;
+        }
         if let Ok(mut signals) = self.signals.try_borrow_mut() {
-            let cap = signals.len().saturating_mul(2).max(8);
-            if signals.capacity() > cap {
-                signals.shrink_to(cap);
+            if signals.is_empty() {
+                if signals.capacity() > 0 {
+                    signals.shrink_to_fit();
+                }
+            } else {
+                let cap = signals.len().saturating_mul(2).max(8);
+                if signals.capacity() > cap {
+                    signals.shrink_to(cap);
+                }
             }
         }
+    }
+
+    /// Approximate Rust-heap bytes retained by this VM's host signal lookup table.
+    pub(crate) fn signals_retained_bytes(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+        if !seen_shared.insert(Rc::as_ptr(&self.signals) as usize) {
+            return 0;
+        }
+        let mut bytes = RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, FnHandle>>>();
+        if let Ok(signals) = self.signals.try_borrow() {
+            bytes = bytes
+                .saturating_add(
+                    signals
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(String, FnHandle)>() + 1),
+                )
+                .saturating_add(signals.keys().map(String::capacity).sum::<usize>());
+        }
+        bytes
     }
 
     pub(crate) fn module_obj(&self) -> Option<JsObj> {
@@ -647,13 +787,16 @@ pub(crate) fn export_fn_in_ctx(
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "vm_tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "abort_tests.rs"]
 mod abort_tests;
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "vm_boot_tests.rs"]
 mod boot_tests;

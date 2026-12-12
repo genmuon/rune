@@ -6,18 +6,53 @@
 //! runtime permission rules, payload roundtrips, and FIFO deduplication are deterministically
 //! verified without an Android device or emulator.
 
-use std::collections::VecDeque;
+use std::time::Duration;
 
-use super::{ACTION, Click, Permission};
+use super::{Permission, Urgency};
 
-/// Android 6.0 (Marshmallow): `PendingIntent.FLAG_IMMUTABLE` introduced.
+mod payload;
+mod tap;
+
+#[cfg(test)]
+pub(crate) use self::payload::decode_payload;
+pub(crate) use self::payload::encode_payload;
+#[cfg(test)]
+pub(crate) use self::tap::tap_dedup_key;
+pub(crate) use self::tap::{IntentTapInput, TapInbox, extract_tap};
+
+/// Android 4.4W (API 20): `Notification.Builder.setGroup(String)` introduced.
+pub(crate) const API_NOTIFICATION_GROUPS: i32 = 20;
+/// Android 6.0 (Marshmallow): `PendingIntent.FLAG_IMMUTABLE` and
+/// `NotificationManager.getActiveNotifications()` introduced.
 pub(crate) const API_PENDING_INTENT_IMMUTABLE: i32 = 23;
+/// Android 6.0 (Marshmallow): `NotificationManager.getActiveNotifications()` introduced.
+pub(crate) const API_ACTIVE_NOTIFICATIONS: i32 = 23;
 /// Android 7.0 (Nougat): `NotificationManager.areNotificationsEnabled()` introduced.
 pub(crate) const API_ARE_NOTIFICATIONS_ENABLED: i32 = 24;
 /// Android 8.0 (Oreo): `NotificationChannel` required for posting notifications.
 pub(crate) const API_NOTIFICATION_CHANNELS: i32 = 26;
 /// Android 10 (Q): `Intent.setIdentifier(String)` introduced for PendingIntent matching.
 pub(crate) const API_INTENT_IDENTIFIER: i32 = 29;
+
+/// Returns whether `Notification.Builder.setTimeoutAfter(long)` is available (Android 8.0 / API 26+).
+pub(crate) const fn supports_timeout_after(api: i32) -> bool {
+    api >= API_NOTIFICATION_CHANNELS
+}
+
+/// Clamps `Notification::expires_after` into positive milliseconds for
+/// `Notification.Builder.setTimeoutAfter(long)`, returning `None` when omitted or zero.
+pub(crate) fn timeout_after_ms(expires_after: Option<Duration>) -> Option<i64> {
+    crate::image::expiry_millis_i64(expires_after)
+}
+
+/// Returns whether `BitmapFactory.Options` `outWidth` and `outHeight` are positive and within
+/// [`MAX_IMAGE_DIMENSION`](crate::MAX_IMAGE_DIMENSION).
+pub(crate) const fn bitmap_bounds_within_limit(out_width: i32, out_height: i32) -> bool {
+    out_width > 0
+        && out_height > 0
+        && (out_width as u32) <= crate::MAX_IMAGE_DIMENSION
+        && (out_height as u32) <= crate::MAX_IMAGE_DIMENSION
+}
 /// Android 13 (Tiramisu): `android.permission.POST_NOTIFICATIONS` runtime permission introduced.
 pub(crate) const API_POST_NOTIFICATIONS: i32 = 33;
 
@@ -36,6 +71,10 @@ pub const REQUEST_CODE_POST_NOTIFICATIONS: i32 = 0x5257;
 pub const CHANNEL_ID_SILENT: &str = "rune.notifications.silent";
 /// Stable channel ID for audible notifications (`Notification::sound(true)`).
 pub const CHANNEL_ID_DEFAULT: &str = "rune.notifications.default";
+/// Stable channel ID for urgent / time-sensitive audible notifications (`IMPORTANCE_HIGH`).
+pub const CHANNEL_ID_URGENT: &str = "rune.notifications.urgent";
+/// Stable channel ID for urgent / time-sensitive silent notifications (`IMPORTANCE_HIGH`, muted).
+pub const CHANNEL_ID_URGENT_SILENT: &str = "rune.notifications.urgent.silent";
 /// Default user-visible notification channel label when `register` has not provided an app name.
 pub(crate) const DEFAULT_CHANNEL_NAME: &str = "Notifications";
 
@@ -135,6 +174,15 @@ impl ChannelPriority {
         if sound { Self::Default } else { Self::Low }
     }
 
+    /// Selects the channel/legacy priority from both `sound` and [`Urgency`].
+    pub(crate) const fn from_sound_and_urgency(sound: bool, urgency: Urgency) -> Self {
+        match urgency {
+            Urgency::Low => Self::Low,
+            Urgency::Normal => Self::from_sound(sound),
+            Urgency::TimeSensitive | Urgency::Critical => Self::High,
+        }
+    }
+
     /// Maps to `android.app.NotificationManager.IMPORTANCE_*` (API 26+).
     pub(crate) const fn importance(self) -> i32 {
         match self {
@@ -179,8 +227,30 @@ pub(crate) struct ChannelConfig {
 /// Channel IDs stay constant even if `register` updates the app's display name so calling
 /// `createNotificationChannel` again renames the existing channel in-place instead of stranding
 /// orphan channels in Android Settings.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const fn default_channel_id(sound: bool) -> &'static str {
     if sound { CHANNEL_ID_DEFAULT } else { CHANNEL_ID_SILENT }
+}
+
+/// Returns the stable Android notification channel ID for `sound` and [`Urgency`].
+pub(crate) const fn channel_id_for(sound: bool, urgency: Urgency) -> &'static str {
+    match urgency {
+        Urgency::Low => CHANNEL_ID_SILENT,
+        Urgency::Normal => {
+            if sound {
+                CHANNEL_ID_DEFAULT
+            } else {
+                CHANNEL_ID_SILENT
+            }
+        }
+        Urgency::TimeSensitive | Urgency::Critical => {
+            if sound {
+                CHANNEL_ID_URGENT
+            } else {
+                CHANNEL_ID_URGENT_SILENT
+            }
+        }
+    }
 }
 
 /// Sanitizes an optional app display name for use in Android notification channel labels.
@@ -191,19 +261,23 @@ pub(crate) fn sanitize_channel_name(raw: Option<&str>) -> String {
     let Some(raw) = raw else {
         return DEFAULT_CHANNEL_NAME.to_owned();
     };
-    let cleaned: String = raw
+    // One allocation: drop controls and leading whitespace while collecting, then trim the end
+    // and cap the scalar count in place (the same result as `filter → trim → take`).
+    let mut cleaned: String = raw
         .chars()
         .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(MAX_CHANNEL_NAME_LEN)
+        .skip_while(|c| c.is_whitespace())
         .collect();
+    cleaned.truncate(cleaned.trim_end().len());
+    if let Some((cut, _)) = cleaned.char_indices().nth(MAX_CHANNEL_NAME_LEN) {
+        cleaned.truncate(cut);
+    }
     if cleaned.is_empty() { DEFAULT_CHANNEL_NAME.to_owned() } else { cleaned }
 }
 
-/// Builds the two default notification channel specs (silent + sound) registered on API 26+.
-pub(crate) fn default_channels(app_name: Option<&str>) -> [ChannelConfig; 2] {
+/// Builds the default notification channel specs (silent, default, urgent, urgent-silent)
+/// registered on API 26+.
+pub(crate) fn default_channels(app_name: Option<&str>) -> [ChannelConfig; 4] {
     let base = sanitize_channel_name(app_name);
     [
         ChannelConfig {
@@ -217,14 +291,42 @@ pub(crate) fn default_channels(app_name: Option<&str>) -> [ChannelConfig; 2] {
         },
         ChannelConfig {
             id: CHANNEL_ID_DEFAULT,
-            name: base,
+            name: base.clone(),
             description: "Notifications with default sound",
             priority: ChannelPriority::from_sound(true),
             sound: true,
             vibration: true,
             show_badge: true,
         },
+        ChannelConfig {
+            id: CHANNEL_ID_URGENT,
+            name: format!("{base} (Urgent)"),
+            description: "Time-sensitive and critical notifications",
+            priority: ChannelPriority::High,
+            sound: true,
+            vibration: true,
+            show_badge: true,
+        },
+        ChannelConfig {
+            id: CHANNEL_ID_URGENT_SILENT,
+            name: format!("{base} (Urgent, Silent)"),
+            description: "Silent time-sensitive and critical notifications",
+            priority: ChannelPriority::High,
+            sound: false,
+            vibration: false,
+            show_badge: true,
+        },
     ]
+}
+
+/// Whether `Notification.Builder.setGroup(String)` is available (API 20+).
+pub(crate) const fn supports_notification_groups(api_level: i32) -> bool {
+    api_level >= API_NOTIFICATION_GROUPS
+}
+
+/// Whether `NotificationManager.getActiveNotifications()` is available (API 23+).
+pub(crate) const fn supports_active_notifications(api_level: i32) -> bool {
+    api_level >= API_ACTIVE_NOTIFICATIONS
 }
 
 /// Whether `NotificationChannel` creation and `Notification.Builder(Context, String)` apply.
@@ -265,6 +367,15 @@ pub(crate) const fn tap_intent_flags(from_activity: bool) -> i32 {
 /// Computes pre-API 26 `Notification.Builder.setDefaults` flags.
 pub(crate) const fn legacy_defaults(sound: bool) -> i32 {
     if sound { DEFAULT_SOUND } else { DEFAULT_NONE }
+}
+
+/// Computes pre-API 26 `Notification.Builder.setDefaults` flags honoring [`Urgency::Low`].
+pub(crate) const fn legacy_defaults_for(sound: bool, urgency: Urgency) -> i32 {
+    if matches!(urgency, Urgency::Low) {
+        DEFAULT_NONE
+    } else {
+        legacy_defaults(sound)
+    }
 }
 
 /// Picks the first valid (`> 0`) Android drawable resource ID for `setSmallIcon`, falling back to
@@ -402,213 +513,7 @@ pub(crate) fn is_interrupted_permission_result(
     permissions.is_empty() || grant_results.is_empty()
 }
 
-/// Encodes `(id, info)` into a versioned, lossless length-prefixed UTF-8 payload string suitable
-/// for an Android `Intent` string extra:
-/// `rn1:<id_len>:<id><entry_count>:<k0_len>:<k0><v0_len>:<v0>...`
-///
-/// Returns `None` if `info` exceeds [`MAX_INFO_ENTRIES`] or the serialized byte length would
-/// exceed [`MAX_PAYLOAD_BYTES`].
-pub(crate) fn encode_payload(id: &str, info: &[(String, String)]) -> Option<String> {
-    if info.len() > MAX_INFO_ENTRIES {
-        return None;
-    }
-    let mut out = String::with_capacity(
-        PAYLOAD_VERSION_PREFIX.len()
-            .saturating_add(id.len())
-            .saturating_add(32),
-    );
-    out.push_str(PAYLOAD_VERSION_PREFIX);
-    push_len_prefixed(&mut out, id)?;
-    push_count(&mut out, info.len())?;
-    for (k, v) in info {
-        push_len_prefixed(&mut out, k)?;
-        push_len_prefixed(&mut out, v)?;
-    }
-    Some(out)
-}
-
-fn push_count(out: &mut String, n: usize) -> Option<()> {
-    let digits = n.to_string();
-    if out.len().checked_add(digits.len())?.checked_add(1)? > MAX_PAYLOAD_BYTES {
-        return None;
-    }
-    out.push_str(&digits);
-    out.push(':');
-    Some(())
-}
-
-fn push_len_prefixed(out: &mut String, s: &str) -> Option<()> {
-    let digits = s.len().to_string();
-    let total = out
-        .len()
-        .checked_add(digits.len())?
-        .checked_add(1)?
-        .checked_add(s.len())?;
-    if total > MAX_PAYLOAD_BYTES {
-        return None;
-    }
-    out.push_str(&digits);
-    out.push(':');
-    out.push_str(s);
-    Some(())
-}
-
-/// Decodes a payload produced by [`encode_payload`], strictly validating version prefix, size and
-/// entry-count limits, ASCII decimal lengths, UTF-8 boundaries, and zero trailing bytes.
-pub(crate) fn decode_payload(raw: &str) -> Option<Click> {
-    if raw.len() > MAX_PAYLOAD_BYTES {
-        return None;
-    }
-    let mut rest = raw.strip_prefix(PAYLOAD_VERSION_PREFIX)?;
-    let (id, after_id) = take_len_prefixed(rest)?;
-    rest = after_id;
-    let (count, after_count) = take_decimal_prefix(rest)?;
-    if count > MAX_INFO_ENTRIES {
-        return None;
-    }
-    rest = after_count;
-    let mut info = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (key, after_key) = take_len_prefixed(rest)?;
-        let (value, after_val) = take_len_prefixed(after_key)?;
-        info.push((key.to_owned(), value.to_owned()));
-        rest = after_val;
-    }
-    if !rest.is_empty() {
-        return None;
-    }
-    Some(Click { id: id.to_owned(), info })
-}
-
-fn take_decimal_prefix(s: &str) -> Option<(usize, &str)> {
-    let colon = s.find(':')?;
-    let digits = &s[..colon];
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let value = digits.parse::<usize>().ok()?;
-    Some((value, &s[colon + 1..]))
-}
-
-fn take_len_prefixed(s: &str) -> Option<(&str, &str)> {
-    let (len, rest) = take_decimal_prefix(s)?;
-    if len > rest.len() || !rest.is_char_boundary(len) {
-        return None;
-    }
-    Some((&rest[..len], &rest[len..]))
-}
-
-/// Raw fields extracted from an Android `Intent` for notification tap activation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IntentTapInput<'a> {
-    /// `true` during `Activity.onCreate` when `savedInstanceState != null` (rotation/recreation).
-    pub recreated: bool,
-    /// Raw `Intent.getFlags()` bitmask.
-    pub flags: u32,
-    /// `EXTRA_NOTIFICATION_PAYLOAD` string extra, if present.
-    pub payload: Option<&'a str>,
-    /// `EXTRA_NOTIFICATION_ID` string extra fallback for custom hosts omitting the full payload.
-    pub fallback_id: Option<&'a str>,
-    /// Optional `EXTRA_NOTIFICATION_ACTION` button ID.
-    pub action: Option<&'a str>,
-    /// Optional `EXTRA_NOTIFICATION_NONCE` per-post deduplication token.
-    pub nonce: Option<&'a str>,
-}
-
-/// Builds a canonical deduplication key when a non-empty tap nonce is present.
-pub(crate) fn tap_dedup_key(id: &str, action: Option<&str>, nonce: Option<&str>) -> Option<String> {
-    let nonce = nonce.filter(|n| !n.is_empty())?;
-    Some(format!("{id}\0{}\0{nonce}", action.unwrap_or("")))
-}
-
-/// Validates and converts Android `Intent` tap fields into a `(Click, Option<dedup_key>)`.
-///
-/// Rejects recreated activities (`savedInstanceState != null`) and Recents relaunches
-/// (`FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`) so stale notification taps are never replayed.
-pub(crate) fn extract_tap(input: IntentTapInput<'_>) -> Option<(Click, Option<String>)> {
-    if input.recreated || (input.flags & FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0 {
-        return None;
-    }
-    let mut click = match input.payload {
-        Some(raw) => decode_payload(raw)?,
-        None => {
-            let id = input.fallback_id.filter(|s| !s.is_empty())?;
-            Click { id: id.to_owned(), info: Vec::new() }
-        }
-    };
-    if let Some(action) = input.action.filter(|a| !a.is_empty())
-        && click.action().is_none()
-    {
-        click.info.push((ACTION.to_owned(), action.to_owned()));
-    }
-    let dedup = tap_dedup_key(&click.id, click.action(), input.nonce);
-    Some((click, dedup))
-}
-
 /// Whether `ActivityManager.RunningAppProcessInfo.importance` indicates a foreground process.
 pub(crate) const fn is_process_foreground(importance: i32) -> bool {
     importance == IMPORTANCE_FOREGROUND
-}
-
-/// Bounded FIFO inbox for Android notification taps arriving before [`super::on_click`] is
-/// installed (including cold-launch taps), paired with a bounded deduplication window.
-#[derive(Debug)]
-pub(crate) struct TapInbox {
-    max_pending: usize,
-    max_seen: usize,
-    pending: VecDeque<Click>,
-    seen_keys: VecDeque<String>,
-}
-
-impl TapInbox {
-    pub(crate) fn new(max_pending: usize) -> Self {
-        Self {
-            max_pending,
-            max_seen: max_pending.saturating_mul(2),
-            pending: VecDeque::new(),
-            seen_keys: VecDeque::new(),
-        }
-    }
-
-    /// Records `key` in the deduplication window. Returns `false` if already seen recently.
-    pub(crate) fn record_seen(&mut self, key: String) -> bool {
-        if self.max_seen == 0 {
-            return true;
-        }
-        if self.seen_keys.iter().any(|existing| existing == &key) {
-            return false;
-        }
-        if self.seen_keys.len() >= self.max_seen {
-            self.seen_keys.pop_front();
-        }
-        self.seen_keys.push_back(key);
-        true
-    }
-
-    /// Buffers `click` for delivery once `on_click` is installed, evicting the oldest entry if full.
-    pub(crate) fn push_unchecked(&mut self, click: Click) {
-        if self.max_pending == 0 {
-            return;
-        }
-        if self.pending.len() >= self.max_pending {
-            self.pending.pop_front();
-        }
-        self.pending.push_back(click);
-    }
-
-    /// Drains all buffered clicks in FIFO arrival order.
-    pub(crate) fn drain(&mut self) -> Vec<Click> {
-        self.pending.drain(..).collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.pending.len()
-    }
-}
-
-impl Default for TapInbox {
-    fn default() -> Self {
-        Self::new(PENDING_CLICKS_MAX)
-    }
 }

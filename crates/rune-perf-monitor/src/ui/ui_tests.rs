@@ -504,6 +504,19 @@ fn formatting_guards_and_apples_to_apples_memory_pairing() {
     let pm_linux = primary_memory(&win, false);
     assert_eq!(pm_linux.kind, PrimaryMemoryKind::Rss);
     assert_eq!(pm_linux.secondary_label, "Commit");
+    // Linux RSS exposes shared resident memory as RSS - RssAnon, exactly like Windows' pairing.
+    assert_eq!(pm_linux.shared_bytes, Some(40 * 1024 * 1024));
+    // An RssAnon larger than RSS can never underflow into a bogus shared figure.
+    let paged = MemoryPoint {
+        resident_bytes: Some(100 * 1024 * 1024),
+        anonymous_resident_bytes: Some(120 * 1024 * 1024),
+        ..MemoryPoint::default()
+    };
+    assert_eq!(primary_memory(&paged, false).shared_bytes, None);
+    // macOS keeps its footprint pairing and never derives a shared figure.
+    assert_eq!(pm_mac.shared_bytes, None);
+    // Windows Private WS pairing is unchanged.
+    assert_eq!(pm_win.commit_bytes, Some(140 * 1024 * 1024));
 }
 
 #[test]
@@ -670,98 +683,24 @@ fn defensive_math_formatting_ceil_bypass_and_phantom_wake_edge() {
 }
 
 #[test]
-fn windows_heap_live_row_present_with_rss_shared_commit_and_custom_gauges() {
-    use crate::ui::memory_section::build_memory_rows;
-
-    let win = MemoryPoint {
-        resident_bytes: Some(160 * 1024 * 1024),
-        resident_peak_bytes: Some(200 * 1024 * 1024),
-        anonymous_resident_bytes: Some(120 * 1024 * 1024),
-        private_commit_bytes: Some(140 * 1024 * 1024),
-        heap_live_bytes: Some(60 * 1024 * 1024),
-        ..MemoryPoint::default()
-    };
-    let pm_win = primary_memory(&win, true);
-    let bd_win = memory_breakdown(&pm_win);
-    assert_eq!(pm_win.kind, PrimaryMemoryKind::PrivateWs);
-
-    // Tier 4 (BottomFull default spark_h = 115 pt): all 4 rows stay visible even with custom gauges.
-    for has_gauges in [false, true] {
-        let rows = build_memory_rows(&pm_win, bd_win.as_ref(), 115.0, true, has_gauges);
-        let labels: Vec<&str> = rows.iter().map(|r| r.label).collect();
-        assert_eq!(labels, vec!["RSS", "Shared WS", "Commit", "Heap live"]);
-        assert_eq!(rows[1].value, "≈ 40 MB");
-        assert_eq!(rows[3].value, "60 MB (50%)");
-    }
-
-    // Tier 3 (eff_spark_h = 60 pt): drops Shared WS first, keeps RSS, Commit, and Heap live.
-    let rows_t3 = build_memory_rows(&pm_win, bd_win.as_ref(), 66.0, true, true);
-    assert_eq!(
-        rows_t3.iter().map(|r| r.label).collect::<Vec<_>>(),
-        vec!["RSS", "Commit", "Heap live"]
-    );
-
-    // Tier 2 (tight height cap): drops Shared WS and Commit, never drops Heap live.
-    let rows_t2 = build_memory_rows(&pm_win, bd_win.as_ref(), 46.0, false, true);
-    assert_eq!(
-        rows_t2.iter().map(|r| r.label).collect::<Vec<_>>(),
-        vec!["RSS", "Heap live"]
-    );
-    assert!(
-        rows_t2[0]
-            .help
-            .as_deref()
-            .is_some_and(|h| h.contains("RSS peak 200 MB"))
-    );
-
-    // Trimmed heap (heap > primary) marks value with "*" and keeps Heap live visible.
-    let trimmed = MemoryPoint {
-        heap_live_bytes: Some(140 * 1024 * 1024),
-        ..win
-    };
-    let pm_trimmed = primary_memory(&trimmed, true);
-    let rows_trim = build_memory_rows(&pm_trimmed, None, 115.0, true, true);
-    let heap_row = rows_trim.iter().find(|r| r.label == "Heap live").unwrap();
-    assert_eq!(heap_row.value, "140 MB*");
-    assert!(
-        heap_row
-            .help
-            .as_deref()
-            .is_some_and(|h| h.contains("trimmed/paged out"))
-    );
-
-    // Non-Windows (Footprint & RSS): Heap live always kept even with custom gauges.
-    let pm_linux = primary_memory(&win, false);
-    let bd_linux = memory_breakdown(&pm_linux);
-    assert_eq!(
-        build_memory_rows(&pm_linux, bd_linux.as_ref(), 115.0, true, false)
-            .iter()
-            .map(|r| r.label)
-            .collect::<Vec<_>>(),
-        vec!["Commit", "Heap live", "Overhead"]
-    );
-    assert_eq!(
-        build_memory_rows(&pm_linux, bd_linux.as_ref(), 115.0, true, true)
-            .iter()
-            .map(|r| r.label)
-            .collect::<Vec<_>>(),
-        vec!["Commit", "Heap live"]
-    );
-}
-
-#[test]
 fn responsive_auto_tape_collapse_and_bottom_full_height_cap() {
-    // Unspecified / invalid heights preserve the 224 pt default.
-    for h in [None, Some(0.0), Some(-10.0), Some(f32::NAN), Some(f32::INFINITY)] {
+    // Unspecified / invalid heights preserve the 166 pt default.
+    for h in [
+        None,
+        Some(0.0),
+        Some(-10.0),
+        Some(f32::NAN),
+        Some(f32::INFINITY),
+    ] {
         assert_eq!(bottom_full_height(h), BOTTOM_FULL_HEIGHT);
     }
-    // 48% cap clamped to [156, 224] pt.
+    // 48% cap clamped to [156, 166] pt.
     assert_eq!(bottom_full_height(Some(300.0)), BOTTOM_FULL_MIN_HEIGHT);
     assert_eq!(bottom_full_height(Some(325.0)), 156.0);
     assert_eq!(bottom_full_height(Some(340.0)), 163.0);
-    assert_eq!(bottom_full_height(Some(360.0)), 172.0);
-    assert_eq!(bottom_full_height(Some(466.0)), 223.0);
-    assert_eq!(bottom_full_height(Some(467.0)), BOTTOM_FULL_HEIGHT);
+    assert_eq!(bottom_full_height(Some(345.0)), 165.0);
+    assert_eq!(bottom_full_height(Some(346.0)), BOTTOM_FULL_HEIGHT);
+    assert_eq!(bottom_full_height(Some(360.0)), BOTTOM_FULL_HEIGHT);
     assert_eq!(bottom_full_height(Some(680.0)), BOTTOM_FULL_HEIGHT);
 
     // Bottom edge auto-collapses strictly below 340 pt height.
@@ -797,71 +736,28 @@ fn responsive_auto_tape_collapse_and_bottom_full_height_cap() {
 }
 
 #[test]
-fn tape_memory_tooltip_includes_heap_rss_peak_commit_slope_and_rest_delta() {
-    use crate::ui::memory_section::format_memory_tooltip;
-
-    let win = MemoryPoint {
-        resident_bytes: Some(160 * 1024 * 1024),
-        resident_peak_bytes: Some(200 * 1024 * 1024),
-        anonymous_resident_bytes: Some(120 * 1024 * 1024),
-        private_commit_bytes: Some(140 * 1024 * 1024),
-        heap_live_bytes: Some(60 * 1024 * 1024),
-        ..MemoryPoint::default()
-    };
-    let tip_win = format_memory_tooltip(&primary_memory(&win, true), Some(0.5), Some(4));
-    for needle in [
-        "Private WS 120 MB (Task Manager)",
-        "Heap live 60 MB (50%)",
-        "Non-heap private 60 MB (50%: alloc, GPU, stacks)",
-        "RSS 160 MB (≈ 40 MB shared WS)",
-        "RSS peak 200 MB",
-        "Commit 140 MB",
-        "RSS slope +0.5 MB/s",
-        "RSS rest -4 MB",
-    ] {
-        assert!(tip_win.contains(needle), "missing {needle:?} in {tip_win:?}");
-    }
-
-    // Zero rest delta is omitted to avoid noisy "Rest 0 MB" hints.
-    let tip_linux = format_memory_tooltip(&primary_memory(&win, false), Some(-0.2), Some(0));
-    for needle in [
-        "RSS 160 MB",
-        "Peak 200 MB",
-        "Commit 140 MB",
-        "Anon RSS 120 MB",
-        "Heap live 60 MB (38%)",
-        "Slope -0.2 MB/s",
-    ] {
-        assert!(
-            tip_linux.contains(needle),
-            "missing {needle:?} in {tip_linux:?}"
-        );
-    }
-    assert!(!tip_linux.contains("Rest "));
-
-    let mac = MemoryPoint {
-        footprint_bytes: Some(150 * 1024 * 1024),
-        footprint_peak_bytes: Some(180 * 1024 * 1024),
-        resident_bytes: Some(210 * 1024 * 1024),
-        heap_live_bytes: Some(75 * 1024 * 1024),
-        ..MemoryPoint::default()
-    };
-    let tip_mac = format_memory_tooltip(&primary_memory(&mac, false), None, Some(-3));
-    assert!(tip_mac.contains("Footprint 150 MB"));
-    assert!(tip_mac.contains("Peak 180 MB"));
-    assert!(tip_mac.contains("RSS 210 MB"));
-    assert!(tip_mac.contains("Heap live 75 MB (50%)"));
-    assert!(tip_mac.contains("RSS rest +3 MB"));
-}
-
-#[test]
 fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch_origin() {
     use crate::{HostSpanId, HostSpanTable};
     use rune::{FrameStage, StageBoundary};
 
-    let stage_span = |obs: &PerfObserverHandle, base: Instant, start_us: u64, end_us: u64, st: FrameStage, seq: u64| {
-        obs.observe_stage_parts_for_test(base + Duration::from_micros(start_us), st, StageBoundary::Begin, Some(seq));
-        obs.observe_stage_parts_for_test(base + Duration::from_micros(end_us), st, StageBoundary::End, Some(seq));
+    let stage_span = |obs: &PerfObserverHandle,
+                      base: Instant,
+                      start_us: u64,
+                      end_us: u64,
+                      st: FrameStage,
+                      seq: u64| {
+        obs.observe_stage_parts_for_test(
+            base + Duration::from_micros(start_us),
+            st,
+            StageBoundary::Begin,
+            Some(seq),
+        );
+        obs.observe_stage_parts_for_test(
+            base + Duration::from_micros(end_us),
+            st,
+            StageBoundary::End,
+            Some(seq),
+        );
     };
 
     let origin = launch_origin();
@@ -889,19 +785,47 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
     let f1 = at_ms(origin, 500);
     stage_span(&obs, f1, 0, 1_500, FrameStage::Layout, 1);
     stage_span(&obs, f1, 1_500, 2_000, FrameStage::Paint, 1);
-    obs.observe_encoded_parts_for_test(f1 + Duration::from_micros(2_000), 1, FrameOutcome::Drawn, Some(1.4), Some(0.6), None, None);
+    obs.observe_encoded_parts_for_test(
+        f1 + Duration::from_micros(2_000),
+        1,
+        FrameOutcome::Drawn,
+        Some(1.4),
+        Some(0.6),
+        None,
+        None,
+    );
 
     // Frame 2 (breach, origin + 1_200 ms): Redraw wraps Runtime 1.0 ms (600 us host span) + Text 4.2 ms + Paint 1.8 ms.
     let f2 = at_ms(origin, 1_200);
     obs.observe_stage_parts_for_test(f2, FrameStage::Redraw, StageBoundary::Begin, Some(2));
     obs.observe_stage_parts_for_test(f2, FrameStage::Runtime, StageBoundary::Begin, Some(2));
-    let tok = spans.enter_span_at(span_id, f2 + Duration::from_micros(100)).expect("gate enabled");
+    let tok = spans
+        .enter_span_at(span_id, f2 + Duration::from_micros(100))
+        .expect("gate enabled");
     spans.exit_span_at(tok, f2 + Duration::from_micros(700));
-    obs.observe_stage_parts_for_test(f2 + Duration::from_micros(1_000), FrameStage::Runtime, StageBoundary::End, Some(2));
+    obs.observe_stage_parts_for_test(
+        f2 + Duration::from_micros(1_000),
+        FrameStage::Runtime,
+        StageBoundary::End,
+        Some(2),
+    );
     stage_span(&obs, f2, 1_000, 5_200, FrameStage::Text, 2);
     stage_span(&obs, f2, 5_200, 7_000, FrameStage::Paint, 2);
-    obs.observe_stage_parts_for_test(f2 + Duration::from_micros(7_000), FrameStage::Redraw, StageBoundary::End, Some(2));
-    obs.observe_encoded_parts_for_test(f2 + Duration::from_micros(7_000), 2, FrameOutcome::Drawn, Some(5.2), Some(1.8), None, None);
+    obs.observe_stage_parts_for_test(
+        f2 + Duration::from_micros(7_000),
+        FrameStage::Redraw,
+        StageBoundary::End,
+        Some(2),
+    );
+    obs.observe_encoded_parts_for_test(
+        f2 + Duration::from_micros(7_000),
+        2,
+        FrameOutcome::Drawn,
+        Some(5.2),
+        Some(1.8),
+        None,
+        None,
+    );
 
     assert!(feed.push_sample(mem_sample(at_ms(origin, 1_500), 128, 64)));
     feed.record_rest_reclaim(at_ms(origin, 2_000), 128 * 1024 * 1024, 120 * 1024 * 1024);
@@ -922,7 +846,10 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
         assert_eq!(br.seq, 2);
         assert!((guard.at_ms(br.at) - 1_207.0).abs() < 1e-3);
         let stages = br.stages.expect("breach retains raw StageTimes");
-        assert_eq!(stages.get(FrameStage::Runtime), Duration::from_micros(1_000));
+        assert_eq!(
+            stages.get(FrameStage::Runtime),
+            Duration::from_micros(1_000)
+        );
         assert_eq!(stages.get(FrameStage::Text), Duration::from_micros(4_200));
         assert_eq!(stages.get(FrameStage::Paint), Duration::from_micros(1_800));
         assert_eq!(stages.largest_non_pacing_stage(), Some(FrameStage::Text));
@@ -942,13 +869,25 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
         .unwrap();
     assert_eq!(via_closure, 2);
 
-    // Projected PanelSnapshot aligns frame at_ms, memory sample at_ms, and rest reclaim at_ms
-    // against the same shared launch origin.
+    // Live published PanelSnapshot omits redundant WindowMetrics::frames (passive charts read
+    // LiveRing directly) while keeping worst/memory/rest timestamps aligned to launch origin.
     let pub_snap = panel.snapshot().unwrap();
-    assert!((pub_snap.window.frames[0].at_ms - 502.0).abs() < 1e-3);
-    assert!((pub_snap.window.frames[1].at_ms - 1_207.0).abs() < 1e-3);
+    assert!(pub_snap.window.frames.is_empty());
+    assert!((pub_snap.window.worst.unwrap().point.at_ms - 1_207.0).abs() < 1e-3);
     assert!((pub_snap.process.samples[0].at_ms - 1_500.0).abs() < 1e-3);
     assert!((pub_snap.process.last_rest_reclaim_at_ms.unwrap() - 2_000.0).abs() < 1e-3);
+
+    // Freezing populates full WindowMetrics::frames immediately (BEFORE polling) so charts never
+    // flash empty on the Live -> Frozen transition.
+    panel.control(Control::Freeze, now, &feed);
+    let frozen_immediate = panel.snapshot().unwrap();
+    assert_eq!(frozen_immediate.window.capture, Capture::Frozen);
+    assert_eq!(frozen_immediate.window.frames.len(), 2);
+    assert_eq!(frozen_immediate.window.frame_count(), 2);
+    assert!((frozen_immediate.window.frames[0].at_ms - 502.0).abs() < 1e-3);
+    assert!((frozen_immediate.window.frames[1].at_ms - 1_207.0).abs() < 1e-3);
+    let _out = panel.poll_with_clock(&mut feed, now, 2.05, true);
+    assert_eq!(panel.snapshot().unwrap().window.frames.len(), 2);
 
     // Seeded mode returns None / empty for live monitor accessors.
     panel.install_seeded(std::rc::Rc::new(PanelSnapshot::default()));
@@ -957,4 +896,72 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
     assert!(panel.with_window_snapshot(now, |_, _| ()).is_none());
     assert!(panel.last_host_attribution().is_none());
     assert!(panel.recent_host_spans().is_empty());
+}
+
+#[test]
+fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
+    let base = launch_origin();
+    let mut feed = PerfProcessFeed::manual().with_origin(base);
+    let mut panel = PerfPanelState::default()
+        .with_origin(base)
+        .with_layout(PerfLayout::BottomFull);
+    let _out = panel.show(&mut feed, base, 0.0);
+    let obs = panel.observer();
+    let gen_cell = obs.drawn_gen();
+    let start_gen = gen_cell.get();
+
+    let push = |ms: u64, seq: u64, upd: f64, enc: f64| {
+        obs.observe_encoded_parts_for_test(
+            at_ms(base, ms),
+            seq,
+            FrameOutcome::Drawn,
+            Some(upd),
+            Some(enc),
+            None,
+            None,
+        );
+    };
+    // 18 calm frames at 4 ms intervals (~250 Hz over 68 ms): paced at 33 ms (~30 Hz: bumps at
+    // t=0 ms and t=36 ms -> 2 total, leaving t=40..68 ms buffered in Pending).
+    for i in 0..18u64 {
+        push(i * 4, i + 1, 2.0, 0.5);
+    }
+    assert_eq!(panel.live_ring_bars().len(), 18);
+    assert_eq!(gen_cell.get() - start_gen, 2, "calm 250 Hz burst must coalesce to 33 ms pacing");
+
+    // Ceiling step-up bumps drawn_gen immediately even inside the 33 ms pacing window.
+    let before_spike = gen_cell.get();
+    push(66, 19, 24.0, 2.0);
+    assert!(panel.ceil_ms() > 8.0);
+    assert_eq!(gen_cell.get(), before_spike + 1, "ceiling step-up must bypass pacing");
+
+    // Ordinary budget breach below the already-raised ceiling still bypasses the 33 ms window.
+    let ceil_after_spike = panel.ceil_ms();
+    push(67, 20, 18.0, 1.0);
+    assert_eq!(panel.ceil_ms(), ceil_after_spike);
+    assert_eq!(gen_cell.get(), before_spike + 2, "budget breach must bypass 33 ms pacing");
+
+    // Trailing calm frame inside the 33 ms window buffers in Pending, then flushes on Publish.
+    push(68, 21, 2.0, 0.5);
+    assert_eq!(gen_cell.get(), before_spike + 2);
+    let pub_out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
+    assert!(pub_out.changed);
+    assert_eq!(gen_cell.get(), before_spike + 3, "publish must flush buffered trailing bars");
+
+    // Control::Clear resets pacing and bumps drawn_gen immediately.
+    panel.control(Control::Clear, at_ms(base, 410), &feed);
+    assert_eq!(gen_cell.get(), before_spike + 4);
+    panel.close();
+}
+
+#[test]
+fn waterfall_classifies_input_and_motion_stages_under_host() {
+    assert_eq!(
+        super::waterfall::stage_name_to_waterfall_idx(Some("input")),
+        Some(0)
+    );
+    assert_eq!(
+        super::waterfall::stage_name_to_waterfall_idx(Some("motion")),
+        Some(0)
+    );
 }

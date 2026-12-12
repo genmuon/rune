@@ -12,7 +12,10 @@ mod windows;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{sync, take_clauses, take_direct_commit, take_select};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{sync, sync_cursor_area, take_clauses, take_select};
+pub(crate) use windows::{
+    install, sync, sync_cursor_area, take_clauses, take_layout_changed, take_os_detached,
+    take_select,
+};
 
 /// Publishes the focused field's logical cursor area and fallback scale factor for Windows
 /// `IMR_QUERYCHARPOSITION` screen-coordinate queries. No-op on other platforms.
@@ -25,6 +28,19 @@ pub(crate) fn sync_cursor_area(_window: &winit::window::Window, _area: Option<([
 #[cfg(not(target_os = "macos"))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn take_direct_commit(_window: &winit::window::Window) -> Option<String> { None }
+
+/// Non-`noop:` AppKit `doCommandBySelector:` selector names recorded during the current
+/// `keyDown:`'s `interpretKeyEvents:` pass for `window`, once. Empty off macOS.
+#[cfg(target_os = "macos")]
+pub(crate) fn take_key_commands(window: &winit::window::Window) -> Vec<String> {
+    winit::platform::macos::take_key_commands(window.id())
+}
+
+/// Non-`noop:` AppKit `doCommandBySelector:` selector names recorded during the current
+/// `keyDown:`'s `interpretKeyEvents:` pass for `window`, once. Empty off macOS.
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+pub(crate) fn take_key_commands(_window: &winit::window::Window) -> Vec<String> { Vec::new() }
 
 /// macOS device-dependent modifier masks from IOKit's `IOLLEvent.h` (`NX_DEVICELALTKEYMASK` and
 /// `NX_DEVICERALTKEYMASK`), matching winit's `lalt_pressed` / `ralt_pressed`.

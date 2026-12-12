@@ -84,24 +84,30 @@ pub(crate) struct Outcome {
 /// come first, followed by matching knobs (skipping redundant knob rows when a group matched
 /// solely by its group/parent name and no term matched the knob itself).
 pub(crate) fn group_hits(groups: &[Group], query: &str) -> Vec<Hit> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let words = crate::tree::query_words(query);
     if words.is_empty() {
         return (0..groups.len()).map(Hit::Group).collect();
     }
     let mut out = Vec::new();
     let mut knobs = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
-        let ghay = format!("{} {}", g.under, g.name).to_lowercase();
-        let g_hit = words.iter().all(|w| ghay.contains(w.as_str()));
+        let g_has = |w: &str| {
+            crate::tree::contains_icase(g.under, w) || crate::tree::contains_icase(g.name, w)
+        };
+        let g_hit = words.iter().all(|w| g_has(w));
         if g_hit {
             out.push(Hit::Group(gi));
         }
         for (ki, d) in g.knobs.iter().enumerate() {
-            let khay = format!("{} {} {}", d.title(), d.name, d.describe()).to_lowercase();
+            let k_has = |w: &str| {
+                crate::tree::contains_icase(d.title(), w)
+                    || crate::tree::contains_icase(d.name, w)
+                    || crate::tree::contains_icase(d.describe(), w)
+            };
             let k_hit = if g_hit {
-                words.iter().all(|w| khay.contains(w.as_str()))
+                words.iter().all(|w| k_has(w))
             } else {
-                words.iter().all(|w| ghay.contains(w.as_str()) || khay.contains(w.as_str()))
+                words.iter().all(|w| g_has(w) || k_has(w))
             };
             if k_hit {
                 knobs.push(Hit::Knob(gi, ki));
@@ -178,9 +184,9 @@ impl Knobs {
                 } else {
                     self.picking = false;
                     if self.group.as_deref() != Some(group) {
-                        self.group = Some(group.to_owned());
+                        group.clone_into(self.group.get_or_insert_with(String::new));
                     }
-                    self.hot = Some(knob.to_owned());
+                    knob.clone_into(self.hot.get_or_insert_with(String::new));
                     self.hot_opt = Some((knob.to_owned(), current));
                     self.menu = Menu::Choice {
                         group: group.to_owned(),
@@ -402,8 +408,10 @@ impl Knobs {
                         let step = if ev.key == Key::Down { 1 } else { -1 };
                         let next = (cur as i32 + step).rem_euclid(n as i32) as usize;
                         self.step_menu(Event::Hover(next));
-                        self.hot = Some(knob_name.to_owned());
-                        self.hot_opt = Some((knob_name.to_owned(), next));
+                        knob_name.clone_into(self.hot.get_or_insert_with(String::new));
+                        let opt = self.hot_opt.get_or_insert_with(|| (String::new(), 0));
+                        knob_name.clone_into(&mut opt.0);
+                        opt.1 = next;
                         Outcome {
                             handled: true,
                             scroll_to: Some(format!("knobs-opt-{next}")),

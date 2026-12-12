@@ -486,6 +486,34 @@ fn linear_bt2020_to_srgb_preserves_white_black_and_extended_primaries() {
 }
 
 #[test]
+fn linear_srgb_to_bt2020_inverts_bt2020_to_srgb_and_preserves_white_and_black() {
+    assert_eq!(linear_srgb_to_bt2020([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+    assert_eq!(linear_srgb_to_bt2020([1.0, 1.0, 1.0]), [1.0, 1.0, 1.0]);
+    for sample in [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.25, 0.75],
+        [4.93, 1.0, 19.7],
+        linear_p3_to_srgb([1.0, 0.0, 0.0]),
+        linear_p3_to_srgb([0.0, 1.0, 0.0]),
+        linear_p3_to_srgb([0.0, 0.0, 1.0]),
+    ] {
+        let bt2020 = linear_srgb_to_bt2020(sample);
+        let back = linear_bt2020_to_srgb(bt2020);
+        for c in 0..3 {
+            let tol = (sample[c].abs() * 1e-5).max(1e-5);
+            assert!((back[c] - sample[c]).abs() < tol, "sample={sample:?}, bt2020={bt2020:?}, back={back:?}");
+        }
+    }
+    // Every sRGB primary lies strictly inside BT.2020 with non-negative channels.
+    for primary in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+        let out = linear_srgb_to_bt2020(primary);
+        assert!(out.iter().all(|&v| v > 0.0 && v < 1.0), "primary={primary:?} -> {out:?}");
+    }
+}
+
+#[test]
 fn extended_srgb_encode_and_decode_preserve_negative_and_wide_gamut_channels() {
     // Non-negative values match `srgb_encode` / `srgb_decode` bit-for-bit.
     for v in [0.0_f32, -0.0, 0.001, 0.003_130_8, 0.040_45, 0.25, 0.5, 1.0, 1.224_940_2, 2.0] {
@@ -703,4 +731,42 @@ fn wide_gamut_and_extended_neutral_round_trip_and_size_invariants() {
             assert!(!back.r.is_sign_negative() && !back.g.is_sign_negative() && !back.b.is_sign_negative());
         }
     }
+}
+
+#[test]
+fn hex_rejects_non_ascii_and_invalid_strings_without_panicking() {
+    for bad in [
+        "",
+        "#",
+        "ff0000",
+        "#12",
+        "#1234",
+        "#12345",
+        "#1234567",
+        "#123456789",
+        "#ggg",
+        "#+1+2+3",
+        "#+1+2+3+4",
+        "#é1",
+        "#1é",
+        "#€",
+        "#é12",
+        "#🦀",
+        "#é1234",
+        "#12é34",
+        "#é123456",
+        "#€€",
+    ] {
+        assert_eq!(hex(bad), None, "expected None for {bad:?}");
+    }
+
+    let orange = Color { r: srgb_decode(1.0), g: srgb_decode(136.0 / 255.0), b: 0.0, a: 1.0 };
+    assert_eq!(hex("#f80"), Some(orange));
+    assert_eq!(hex("#F80"), Some(orange));
+    assert_eq!(hex("#ff8800"), Some(orange));
+    assert_eq!(hex("#FF8800"), Some(orange));
+    assert_eq!(hex("#000"), Some(Color::BLACK));
+    assert_eq!(hex("#fff"), Some(Color::WHITE));
+    assert_eq!(hex("#ff880080"), Some(Color { a: 128.0 / 255.0, ..orange }));
+    assert_eq!(hex("#00000000"), Some(Color::TRANSPARENT));
 }

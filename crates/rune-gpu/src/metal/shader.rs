@@ -7,7 +7,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_ulong, c_void};
 use std::future::ready;
 use std::pin::Pin;
 use std::ptr::NonNull;
@@ -49,10 +49,36 @@ pub(crate) struct Ir {
 
 /// Failure kind returned by `compile` so binding-array capability/layout mismatches route to
 /// `ErrorFilter::Validation` while preserving `ErrorFilter::Internal` for compiler failures.
-pub(super) enum CompileError {
+pub(super) struct CompileError(Box<CompileErrorKind>);
+
+pub(super) enum CompileErrorKind {
     Validation(String),
     Internal(String),
 }
+
+impl CompileError {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn validation(msg: impl Into<String>) -> Self {
+        Self(Box::new(CompileErrorKind::Validation(msg.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn internal(msg: impl Into<String>) -> Self {
+        Self(Box::new(CompileErrorKind::Internal(msg.into())))
+    }
+
+    pub(super) fn into_kind(self) -> CompileErrorKind {
+        *self.0
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<CompileError>() == 8);
+    assert!(std::mem::size_of::<Result<(), CompileError>>() == 8);
+};
 
 /// An entry point compiled for one pipeline, and the `(binding, array_index)` storage entries
 /// whose byte sizes it reads from the sizes buffer, in the order it reads them.
@@ -91,11 +117,58 @@ pub(super) struct Msl {
     pub(super) workgroup_memory: Vec<u32>,
 }
 
+#[allow(dead_code)]
+#[repr(C)]
+struct BlockClass([*mut c_void; 32]);
+
 #[link(name = "System")]
 unsafe extern "C" {
-    fn dispatch_data_create(buffer: NonNull<c_void>, size: usize, queue: *mut c_void, destructor: *mut c_void) -> *mut AnyObject;
+    static _NSConcreteGlobalBlock: BlockClass;
+    fn dispatch_data_create(buffer: NonNull<c_void>, size: usize, queue: *mut c_void, destructor: *const c_void) -> *mut AnyObject;
     fn dispatch_release(object: *mut AnyObject);
 }
+
+#[allow(dead_code)]
+#[repr(C)]
+struct StaticBlockDescriptor {
+    reserved: c_ulong,
+    size: c_ulong,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct StaticNoopBlock {
+    isa: *const c_void,
+    flags: c_int,
+    reserved: c_int,
+    invoke: extern "C" fn(*mut c_void),
+    descriptor: *const StaticBlockDescriptor,
+}
+
+// SAFETY: Immutable global Objective-C block (`BLOCK_IS_GLOBAL`) with no captures;
+// `_Block_copy` / `_Block_release` are no-ops and `invoke` does nothing.
+unsafe impl Sync for StaticNoopBlock {}
+
+extern "C" fn noop_dispatch_destructor(_block: *mut c_void) {}
+
+static NOOP_BLOCK_DESCRIPTOR: StaticBlockDescriptor = StaticBlockDescriptor {
+    reserved: 0,
+    size: std::mem::size_of::<StaticNoopBlock>() as c_ulong,
+};
+
+/// `BLOCK_IS_GLOBAL` (`1 << 28`) per the Apple Block ABI Specification.
+const BLOCK_IS_GLOBAL: c_int = 1 << 28;
+
+/// Static no-op `dispatch_block_t` destructor for zero-copy `dispatch_data_create` over `'static`
+/// bytes without relying on private libdispatch symbols.
+static NOOP_DISPATCH_DESTRUCTOR: StaticNoopBlock = StaticNoopBlock {
+    // Address of libSystem's `_NSConcreteGlobalBlock` symbol (global block ISA per Apple's Block ABI).
+    isa: (&raw const _NSConcreteGlobalBlock).cast(),
+    flags: BLOCK_IS_GLOBAL,
+    reserved: 0,
+    invoke: noop_dispatch_destructor,
+    descriptor: &NOOP_BLOCK_DESCRIPTOR,
+};
 
 impl Ir {
     /// Parses and validates `source` now, unless it is a built-in shader, which parses only if a
@@ -194,7 +267,7 @@ pub(super) fn compile(
 ) -> Result<Compiled, CompileError> {
     let resources = &layout.stages[stage_index];
     let Some(shader) = stage.module.as_custom::<ShaderModule>() else {
-        return Err(CompileError::Validation("shader module does not belong to Rune's Metal backend".into()));
+        return Err(CompileError::validation("shader module does not belong to Rune's Metal backend"));
     };
     match shader {
         ShaderModule::Naga(ir) => {
@@ -206,12 +279,12 @@ pub(super) fn compile(
                 }
                 builtin::capture(ir, &point, resources, points, &key);
             }
-            let (module, info) = ir.try_parsed().map_err(CompileError::Internal)?;
-            let name = resolve_entry_point_name(module, &point).map_err(CompileError::Internal)?;
+            let (module, info) = ir.try_parsed().map_err(CompileError::internal)?;
+            let name = resolve_entry_point_name(module, &point).map_err(CompileError::internal)?;
             let constants: naga::back::PipelineConstants =
                 point.constants.iter().map(|&(k, v)| (k.to_string(), v)).collect();
             let (module, info) = process_overrides(module, info, Some((point.kind, &name)), &constants)
-                .map_err(|e| CompileError::Internal(format!("{name}: overrides: {e:?}")))?;
+                .map_err(|e| CompileError::internal(format!("{name}: overrides: {e:?}")))?;
             if let Some(ep_index) = module.entry_points.iter().position(|e| e.stage == point.kind && e.name == name) {
                 super::arg_buffer::validate_stage_binding_arrays(
                     &module,
@@ -222,7 +295,7 @@ pub(super) fn compile(
                     layout,
                     shared.device_features,
                 )
-                .map_err(CompileError::Validation)?;
+                .map_err(CompileError::validation)?;
                 super::ray_query::validate_stage_ray_query(
                     &module,
                     &info,
@@ -232,7 +305,7 @@ pub(super) fn compile(
                     layout,
                     shared.device_features,
                 )
-                .map_err(CompileError::Validation)?;
+                .map_err(CompileError::validation)?;
             }
             let start = shared.msl_lang();
             let ((library, msl), used) = crate::msl_version::compile_with_fallback(start, |lang| {
@@ -247,7 +320,7 @@ pub(super) fn compile(
                     points,
                     lang,
                 )
-                .map_err(crate::msl_version::AttemptError::Translate)?;
+                .map_err(crate::msl_version::AttemptError::translate)?;
                 let compile = MTLCompileOptions::new();
                 compile.setLanguageVersion(super::device::metal_language_version(lang));
                 compile.setPreserveInvariance(true);
@@ -256,15 +329,15 @@ pub(super) fn compile(
                     .map_err(|e| {
                         let raw = e.localizedDescription().to_string();
                         let formatted = format!("{}: Metal: {raw}", msl.function);
-                        crate::msl_version::AttemptError::Compile { raw, formatted }
+                        crate::msl_version::AttemptError::compile(raw, formatted)
                     })?;
                 Ok((library, msl))
             })
-            .map_err(CompileError::Internal)?;
+            .map_err(CompileError::internal)?;
             if used < start {
                 shared.lower_msl_lang(used);
             }
-            let function = function(&library, &msl.function).map_err(CompileError::Internal)?;
+            let function = function(&library, &msl.function).map_err(CompileError::internal)?;
             Ok(Compiled {
                 function,
                 sized: msl.sized,
@@ -274,37 +347,59 @@ pub(super) fn compile(
             })
         }
         ShaderModule::Library { library, entries } => {
-            let library = library.as_ref().map_err(|e| CompileError::Internal(format!("metallib: {e}")))?;
+            let library = library.as_ref().map_err(|e| CompileError::internal(format!("metallib: {e}")))?;
             if resources.sizes_buffer.is_some() {
-                return Err(CompileError::Internal("a precompiled library can't read storage buffers' sizes".into()));
+                return Err(CompileError::internal("a precompiled library can't read storage buffers' sizes"));
             }
             let (name, workgroup) = match stage.entry {
-                Some(name) => entries.iter().find(|(n, _)| n == name).ok_or_else(|| CompileError::Internal(format!("no entry point {name}")))?,
+                Some(name) => entries.iter().find(|(n, _)| n == name).ok_or_else(|| CompileError::internal(format!("no entry point {name}")))?,
                 None => match entries.as_slice() {
                     [entry] => entry,
-                    _ => return Err(CompileError::Internal(format!("no single {:?} entry point", stage.kind))),
+                    _ => return Err(CompileError::internal(format!("no single {:?} entry point", stage.kind))),
                 },
             };
-            let function = function(library, name).map_err(CompileError::Internal)?;
+            let function = function(library, name).map_err(CompileError::internal)?;
             Ok(Compiled { function, sized: Vec::new(), workgroup: *workgroup, workgroup_memory: Vec::new(), from_builtin: false })
         }
     }
 }
 
-/// The library a `.metallib`'s bytes hold, or why Metal refused it.
-pub(super) fn library(shared: &Shared, bytes: &[u8]) -> Result<Obj<dyn MTLLibrary>, String> {
+/// Loads a `.metallib` from `bytes` via `dispatch_data_create` with `destructor` (`null()`
+/// copies `bytes`; a global no-op block references `'static` bytes in place).
+///
+/// # Safety
+/// When `destructor` is non-null, `bytes` must remain valid for the entire lifetime of the
+/// returned `MTLLibrary`, and `destructor` must point to a valid Objective-C `dispatch_block_t`.
+unsafe fn library_with_destructor(
+    shared: &Shared,
+    bytes: &[u8],
+    destructor: *const c_void,
+) -> Result<Obj<dyn MTLLibrary>, String> {
     // A slice's pointer is never null, even when it is empty, so emptiness is checked by length.
     if bytes.is_empty() { return Err("an empty metallib".into()) }
-    // SAFETY: `bytes` is valid for its nonzero length; dispatch copies it (the default
-    // destructor), and the data object is released after Metal has read it.
+    // SAFETY: caller upholds `bytes` and `destructor` lifetime invariants; `dispatch_release`
+    // drops our ref after Metal finishes reading `data`.
     unsafe {
-        let data = dispatch_data_create(NonNull::from(bytes).cast(), bytes.len(), std::ptr::null_mut(), std::ptr::null_mut());
+        let data = dispatch_data_create(NonNull::from(bytes).cast(), bytes.len(), std::ptr::null_mut(), destructor);
         assert!(!data.is_null(), "dispatch data for a metallib");
         let library: Result<Retained<ProtocolObject<dyn MTLLibrary>>, Retained<NSError>> =
             msg_send![&*shared.device, newLibraryWithData: data, error: _];
         dispatch_release(data);
         library.map_err(|e| e.localizedDescription().to_string())
     }
+}
+
+/// The library a `.metallib`'s bytes hold, or why Metal refused it.
+pub(super) fn library(shared: &Shared, bytes: &[u8]) -> Result<Obj<dyn MTLLibrary>, String> {
+    // SAFETY: `DISPATCH_DATA_DESTRUCTOR_DEFAULT` (`null`) makes libdispatch copy `bytes`.
+    unsafe { library_with_destructor(shared, bytes, std::ptr::null()) }
+}
+
+/// The library a `'static` `.metallib` holds, referencing `bytes` in place without copying.
+pub(super) fn library_static(shared: &Shared, bytes: &'static [u8]) -> Result<Obj<dyn MTLLibrary>, String> {
+    // SAFETY: `bytes` is `'static` and `NOOP_DISPATCH_DESTRUCTOR` is an immutable global
+    // Objective-C `dispatch_block_t` (`BLOCK_IS_GLOBAL`) that leaves `bytes` unfreed.
+    unsafe { library_with_destructor(shared, bytes, (&raw const NOOP_DISPATCH_DESTRUCTOR).cast()) }
 }
 
 pub(super) fn function(library: &ProtocolObject<dyn MTLLibrary>, name: &str) -> Result<Obj<dyn MTLFunction>, String> {

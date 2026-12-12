@@ -4,6 +4,13 @@
 //! Zero plugin-runtime types and zero allocator-private ABI reads: every counter comes directly
 //! from [`crate::WindowMonitor`], [`crate::ProcessHistory`], and [`procwatch::Usage`].
 
+mod memory;
+
+pub use memory::{
+    MemoryBreakdown, MemoryPoint, PrimaryMemory, PrimaryMemoryKind, ProcessMetrics, ProcessStatus,
+    is_heap_exceeding_primary, memory_breakdown, primary_memory,
+};
+
 use std::time::Duration;
 
 use rune::FrameStage;
@@ -12,8 +19,8 @@ use rune_perf::live::{BinRange, BudgetVerdict, CacheCounts, Quantile};
 
 use crate::ui::ring::{BASE_CEIL_MS, DEFAULT_BUDGET_MS};
 use crate::{
-    Activity, Capture, FrameSample, MemorySample, ProcessHistory, Readiness, StageGroup,
-    StageTimes, WindowMonitor,
+    Activity, Capture, FrameSample, Readiness, StageGroup, StageTimes,
+    WindowMonitor,
 };
 
 /// Converts a [`Duration`] to milliseconds as `f64`.
@@ -183,6 +190,9 @@ pub struct WindowMetrics {
     pub held_peak: Option<FrameDetail>,
     pub worst: Option<FrameDetail>,
     pub caches: CacheMetrics,
+    /// Number of drawn frames retained in the monitor's plot window (preserved even when
+    /// `frames` is omitted in `Capture::Live` so live JSON exports report exact `frameCount`).
+    pub drawn_frame_count: usize,
     pub frames: Vec<FramePoint>,
 }
 
@@ -207,6 +217,7 @@ impl Default for WindowMetrics {
             held_peak: None,
             worst: None,
             caches: CacheMetrics::default(),
+            drawn_frame_count: 0,
             frames: Vec::new(),
         }
     }
@@ -216,7 +227,14 @@ impl WindowMetrics {
     /// Returns `true` when at least one `Drawn` frame sample has been recorded.
     #[inline]
     pub fn has_frames(&self) -> bool {
-        self.latency.count > 0 || !self.frames.is_empty()
+        self.latency.count > 0 || self.drawn_frame_count > 0 || !self.frames.is_empty()
+    }
+
+    /// Number of drawn frames in the plot window (preserving the count when `frames` is omitted
+    /// in `Capture::Live` and honoring manually populated `frames` in seeded snapshots).
+    #[inline]
+    pub fn frame_count(&self) -> usize {
+        self.drawn_frame_count.max(self.frames.len())
     }
 
     /// Resolves the active frame Y-axis ceiling, falling back to `max(8.0, budget * 1.6)`.
@@ -231,172 +249,6 @@ impl WindowMetrics {
             Some(c) if c.is_finite() && c >= budget => c,
             _ => BASE_CEIL_MS.max(budget * 1.6),
         }
-    }
-}
-
-/// Availability status of shared OS process memory sampling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ProcessStatus {
-    /// Target does not expose native OS memory counters (e.g. `wasm32`).
-    Unsupported,
-    /// Native sampler is subscribed and awaiting its first completed read.
-    #[default]
-    Waiting,
-    /// At least one OS process memory sample is available.
-    Available,
-}
-
-impl ProcessStatus {
-    /// Stable lowercase wire identifier (`"unsupported"`, `"waiting"`, `"available"`).
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unsupported => "unsupported",
-            Self::Waiting => "waiting",
-            Self::Available => "available",
-        }
-    }
-}
-
-/// One projected point-in-time process memory sample.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct MemoryPoint {
-    pub at_ms: f64,
-    pub footprint_bytes: Option<u64>,
-    pub footprint_peak_bytes: Option<u64>,
-    pub resident_bytes: Option<u64>,
-    pub resident_peak_bytes: Option<u64>,
-    pub private_commit_bytes: Option<u64>,
-    pub anonymous_resident_bytes: Option<u64>,
-    pub heap_live_bytes: Option<i64>,
-    pub fds: Option<u32>,
-    pub cpu_secs: Option<f64>,
-}
-
-/// Immutable projected shared process memory history.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProcessMetrics {
-    pub revision: u64,
-    pub status: ProcessStatus,
-    pub samples: Vec<MemoryPoint>,
-    pub rss_slope_bytes_per_sec: Option<f64>,
-    pub last_rest_reclaim_at_ms: Option<f64>,
-    pub last_rest_drop_bytes: Option<i128>,
-}
-
-impl Default for ProcessMetrics {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl ProcessMetrics {
-    /// Returns an empty process snapshot (`Unsupported` on `wasm32`, `Waiting` natively).
-    pub fn empty() -> Self {
-        let status = if cfg!(target_arch = "wasm32") {
-            ProcessStatus::Unsupported
-        } else {
-            ProcessStatus::Waiting
-        };
-        Self {
-            revision: 0,
-            status,
-            samples: Vec::new(),
-            rss_slope_bytes_per_sec: None,
-            last_rest_reclaim_at_ms: None,
-            last_rest_drop_bytes: None,
-        }
-    }
-
-    /// Projects [`ProcessHistory`] into an immutable [`ProcessMetrics`] value at `revision`,
-    /// measuring timestamps from the first retained sample.
-    pub fn from_history(history: &ProcessHistory, revision: u64) -> Self {
-        let Some(first) = history.samples().next() else {
-            return Self {
-                revision,
-                ..Self::empty()
-            };
-        };
-        Self::from_history_with_origin(history, first.at, revision)
-    }
-
-    /// Projects [`ProcessHistory`] into an immutable [`ProcessMetrics`] value at `revision`,
-    /// measuring `at_ms` and `last_rest_reclaim_at_ms` relative to a shared monotonic `origin`.
-    pub fn from_history_with_origin(
-        history: &ProcessHistory,
-        origin: Instant,
-        revision: u64,
-    ) -> Self {
-        if cfg!(target_arch = "wasm32") {
-            return Self {
-                revision,
-                ..Self::empty()
-            };
-        }
-        let raw: Vec<MemorySample> = history.samples().copied().collect();
-        if raw.is_empty() {
-            return Self {
-                revision,
-                status: ProcessStatus::Waiting,
-                ..Self::empty()
-            };
-        }
-        let samples = raw
-            .iter()
-            .map(|s| MemoryPoint {
-                at_ms: dur_ms(s.at.saturating_duration_since(origin)),
-                footprint_bytes: s.usage.footprint,
-                footprint_peak_bytes: s.usage.footprint_peak,
-                resident_bytes: s.usage.resident,
-                resident_peak_bytes: s.usage.resident_peak,
-                private_commit_bytes: s.usage.private_commit,
-                anonymous_resident_bytes: s.usage.anonymous_resident,
-                heap_live_bytes: s.heap_live_bytes,
-                fds: s.usage.fds,
-                cpu_secs: s.usage.cpu_time.map(|d| d.as_secs_f64()),
-            })
-            .collect();
-        let (last_rest_reclaim_at_ms, last_rest_drop_bytes) = match history.last_rest_reclaim() {
-            Some(r) => {
-                let at_ms = if r.at >= origin {
-                    Some(dur_ms(r.at.saturating_duration_since(origin)))
-                } else {
-                    Some(-dur_ms(origin.saturating_duration_since(r.at)))
-                };
-                (at_ms, Some(r.delta_bytes))
-            }
-            None => (None, None),
-        };
-        Self {
-            revision,
-            status: ProcessStatus::Available,
-            samples,
-            rss_slope_bytes_per_sec: history.rss_bytes_per_second(),
-            last_rest_reclaim_at_ms,
-            last_rest_drop_bytes,
-        }
-    }
-
-    /// Returns the most recent memory sample, if any.
-    #[inline]
-    pub fn latest(&self) -> Option<&MemoryPoint> {
-        self.samples.last()
-    }
-
-    /// Returns resident memory OLS slope in MiB/s when finite.
-    #[inline]
-    pub fn slope_mb_per_sec(&self) -> Option<f64> {
-        self.rss_slope_bytes_per_sec
-            .filter(|v| v.is_finite())
-            .map(|b| b / (1024.0 * 1024.0))
-    }
-
-    /// Returns the last rest-reclaim delta rounded to signed MiB (`> 0` means RSS dropped).
-    #[inline]
-    pub fn rest_drop_mb(&self) -> Option<i64> {
-        let bytes = self.last_rest_drop_bytes?;
-        let mb = (bytes as f64) / (1024.0 * 1024.0);
-        mb.is_finite().then_some(mb.round() as i64)
     }
 }
 
@@ -434,7 +286,7 @@ pub fn project_window_metrics(
     revision: u64,
     ceil_ms: f32,
 ) -> WindowMetrics {
-    project_window_metrics_inner(monitor, at, monitor.epoch(), revision, ceil_ms)
+    project_window_metrics_inner(monitor, at, monitor.epoch(), revision, ceil_ms, false)
 }
 
 /// Projects a [`WindowMonitor`] at monotonic instant `at` into an immutable [`WindowMetrics`],
@@ -446,7 +298,7 @@ pub fn project_window_metrics_with_origin(
     revision: u64,
     ceil_ms: f32,
 ) -> WindowMetrics {
-    project_window_metrics_inner(monitor, at, Some(origin), revision, ceil_ms)
+    project_window_metrics_inner(monitor, at, Some(origin), revision, ceil_ms, false)
 }
 
 fn project_window_metrics_inner(
@@ -455,15 +307,32 @@ fn project_window_metrics_inner(
     origin: Option<Instant>,
     revision: u64,
     ceil_ms: f32,
+    omit_live_frames: bool,
 ) -> WindowMetrics {
     let snap = monitor.snapshot(at);
     let cfg = monitor.config_ref();
     let lat = snap.latency();
-    let frames: Vec<FramePoint> = snap
-        .frames()
-        .map(|s| project_frame_point(s, origin))
-        .collect();
-    let latest_input_ms = frames.iter().rev().find_map(|f| f.input_to_frame_ms);
+    let capture = snap.capture();
+    let (frames, drawn_frame_count, latest_input_ms) =
+        if omit_live_frames && capture == Capture::Live {
+            let mut count = 0usize;
+            let mut latest = None;
+            for s in snap.frames() {
+                count += 1;
+                if let Some(d) = s.input_to_frame {
+                    latest = Some(d);
+                }
+            }
+            (Vec::new(), count, latest.map(dur_ms))
+        } else {
+            let frames: Vec<FramePoint> = snap
+                .frames()
+                .map(|s| project_frame_point(s, origin))
+                .collect();
+            let count = frames.len();
+            let latest = frames.iter().rev().find_map(|f| f.input_to_frame_ms);
+            (frames, count, latest)
+        };
     let cache_sum = snap.cache_summary();
     let budget_ms = dur_ms(lat.budget());
     let resolved_ceil = if ceil_ms.is_finite() && ceil_ms >= budget_ms as f32 {
@@ -473,7 +342,7 @@ fn project_window_metrics_inner(
     };
     WindowMetrics {
         revision,
-        capture: snap.capture(),
+        capture,
         readiness: snap.readiness(),
         activity: snap.activity(),
         latency: LatencyMetrics {
@@ -506,6 +375,7 @@ fn project_window_metrics_inner(
             paint: cache_sum.paint,
             app: monitor.total_app_cache(),
         },
+        drawn_frame_count,
         frames,
     }
 }
@@ -540,132 +410,98 @@ pub fn project_snapshot_with_origin(
     }
 }
 
-/// Primary OS memory metric chosen apples-to-apples for the current platform/sample.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PrimaryMemoryKind {
-    /// macOS `ri_phys_footprint`, paired strictly with `footprint_peak`.
-    Footprint,
-    /// Windows `PrivateWorkingSetSize` (`PROCESS_MEMORY_COUNTERS_EX2`), with explicit RSS peak.
-    PrivateWs,
-    /// Resident working set (`VmRSS` / `WorkingSetSize`), paired strictly with `resident_peak`.
-    Rss,
-}
-
-/// Apples-to-apples primary and secondary memory pairing derived from one [`MemoryPoint`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrimaryMemory {
-    pub kind: PrimaryMemoryKind,
-    pub label: &'static str,
-    pub bytes: Option<u64>,
-    pub peak_label: &'static str,
-    pub peak_bytes: Option<u64>,
-    pub rss_bytes: Option<u64>,
-    pub shared_bytes: Option<u64>,
-    pub commit_bytes: Option<u64>,
-    pub anon_bytes: Option<u64>,
-    pub heap_bytes: Option<i64>,
-    pub secondary_label: &'static str,
-    pub secondary_bytes: Option<u64>,
-}
-
-/// Resolves the primary resident memory metric and matching peak for `sample`.
-pub fn primary_memory(sample: &MemoryPoint, is_windows: bool) -> PrimaryMemory {
-    if let Some(fp) = sample.footprint_bytes {
-        return PrimaryMemory {
-            kind: PrimaryMemoryKind::Footprint,
-            label: "Footprint",
-            bytes: Some(fp),
-            peak_label: "Peak",
-            peak_bytes: sample.footprint_peak_bytes,
-            rss_bytes: sample.resident_bytes,
-            shared_bytes: None,
-            commit_bytes: None,
-            anon_bytes: None,
-            heap_bytes: sample.heap_live_bytes,
-            secondary_label: "RSS",
-            secondary_bytes: sample.resident_bytes,
-        };
-    }
-    if is_windows && let Some(anon) = sample.anonymous_resident_bytes {
-        let shared = sample
-            .resident_bytes
-            .filter(|&r| r >= anon)
-            .map(|r| r - anon);
-        return PrimaryMemory {
-            kind: PrimaryMemoryKind::PrivateWs,
-            label: "Private WS",
-            bytes: Some(anon),
-            peak_label: "RSS peak",
-            peak_bytes: sample.resident_peak_bytes,
-            rss_bytes: sample.resident_bytes,
-            shared_bytes: shared,
-            commit_bytes: sample.private_commit_bytes,
-            anon_bytes: Some(anon),
-            heap_bytes: sample.heap_live_bytes,
-            secondary_label: "RSS",
-            secondary_bytes: sample.resident_bytes,
-        };
-    }
-    let (secondary_label, secondary_bytes) = if sample.private_commit_bytes.is_some() {
-        ("Commit", sample.private_commit_bytes)
-    } else if sample.anonymous_resident_bytes.is_some() {
-        ("Anon RSS", sample.anonymous_resident_bytes)
-    } else {
-        ("Commit", None)
-    };
-    PrimaryMemory {
-        kind: PrimaryMemoryKind::Rss,
-        label: "RSS",
-        bytes: sample.resident_bytes,
-        peak_label: "Peak",
-        peak_bytes: sample.resident_peak_bytes,
-        rss_bytes: sample.resident_bytes,
-        shared_bytes: None,
-        commit_bytes: sample.private_commit_bytes,
-        anon_bytes: sample.anonymous_resident_bytes,
-        heap_bytes: sample.heap_live_bytes,
-        secondary_label,
-        secondary_bytes,
+/// Projects both window metrics and process metrics using a shared monotonic `origin`, omitting
+/// [`WindowMetrics::frames`] while `monitor` is in [`Capture::Live`] (where passive
+/// `El::shape_with_rev` bar charts read `LiveRing` directly) while still computing exact
+/// `latest_input_ms` and populating full `frames` on [`Capture::Frozen`] (and armed captures).
+pub fn project_live_snapshot_with_origin(
+    monitor: &WindowMonitor,
+    at: Instant,
+    origin: Instant,
+    win_revision: u64,
+    ceil_ms: f32,
+    process: ProcessMetrics,
+) -> PanelSnapshot {
+    PanelSnapshot {
+        window: project_window_metrics_inner(
+            monitor,
+            at,
+            Some(origin),
+            win_revision,
+            ceil_ms,
+            true,
+        ),
+        process,
     }
 }
 
-/// Proportional breakdown between counted live heap bytes and remaining primary memory.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MemoryBreakdown {
-    pub primary_bytes: u64,
-    pub heap_bytes: u64,
-    pub non_heap_bytes: u64,
-    pub heap_pct: u32,
-    pub overhead_pct: u32,
-    pub heap_frac: f32,
-}
+#[cfg(test)]
+mod live_snapshot_tests {
+    use rune::FrameOutcome;
 
-/// Returns a proportional live-heap breakdown when `0 <= heap <= primary` and `primary > 0`.
-pub fn memory_breakdown(pm: &PrimaryMemory) -> Option<MemoryBreakdown> {
-    let primary_bytes = pm.bytes.filter(|&b| b > 0)?;
-    let raw_heap = pm.heap_bytes?;
-    let heap_bytes = u64::try_from(raw_heap).ok()?;
-    if heap_bytes > primary_bytes {
-        return None;
-    }
-    let non_heap_bytes = primary_bytes - heap_bytes;
-    let frac = (heap_bytes as f64) / (primary_bytes as f64);
-    let heap_pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
-    Some(MemoryBreakdown {
-        primary_bytes,
-        heap_bytes,
-        non_heap_bytes,
-        heap_pct,
-        overhead_pct: 100 - heap_pct,
-        heap_frac: frac as f32,
-    })
-}
+    use super::*;
+    use crate::{Control, MonitorConfig};
 
-/// Returns `true` when counted live heap exceeds resident primary memory (trimmed/paged out).
-#[inline]
-pub fn is_heap_exceeding_primary(pm: &PrimaryMemory) -> bool {
-    match (pm.bytes, pm.heap_bytes) {
-        (Some(primary), Some(heap)) if heap >= 0 => (heap as u64) > primary,
-        _ => false,
+    #[test]
+    fn project_live_snapshot_omits_frames_when_live_and_populates_when_frozen() {
+        let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+        mon.set_visible(true);
+        let origin = rune::time::now();
+        let t1 = origin + Duration::from_millis(100);
+        let t2 = origin + Duration::from_millis(200);
+        let t3 = origin + Duration::from_millis(300);
+
+        mon.observe_encoded_parts(
+            t1,
+            1,
+            FrameOutcome::Drawn,
+            Some(2.0),
+            Some(0.5),
+            Some(Duration::from_micros(4_200)),
+            None,
+        );
+        mon.observe_encoded_parts(
+            t2,
+            2,
+            FrameOutcome::Drawn,
+            Some(2.5),
+            Some(0.5),
+            Some(Duration::from_micros(7_800)),
+            None,
+        );
+        mon.observe_encoded_parts(t3, 3, FrameOutcome::Drawn, Some(1.5), Some(0.5), None, None);
+
+        // Live projection skips cloning the frame ring while preserving exact latest_input_ms.
+        let live =
+            project_live_snapshot_with_origin(&mon, t3, origin, 1, 16.0, ProcessMetrics::default());
+        assert_eq!(live.window.capture, Capture::Live);
+        assert!(live.window.frames.is_empty());
+        assert_eq!(live.window.frames.capacity(), 0);
+        assert_eq!(live.window.drawn_frame_count, 3);
+        assert_eq!(live.window.frame_count(), 3);
+        assert!(live.window.has_frames());
+        assert!((live.window.latest_input_ms.unwrap() - 7.8).abs() < 1e-6);
+        let live_json =
+            crate::ui::format_summary_json(None, &live, crate::ui::PerfAttribution::default());
+        assert!(
+            live_json.contains("\"frameCount\":3"),
+            "live JSON export must preserve frameCount: {live_json}",
+        );
+
+        // Backwards-compatible `project_snapshot_with_origin` still emits full frames while live.
+        let compat =
+            project_snapshot_with_origin(&mon, t3, origin, 1, 16.0, ProcessMetrics::default());
+        assert_eq!(compat.window.frames.len(), 3);
+        assert_eq!(compat.window.latest_input_ms, live.window.latest_input_ms);
+
+        // Freezing populates full `WindowMetrics::frames` with launch-origin timestamps.
+        mon.control(Control::Freeze, t3);
+        let frozen =
+            project_live_snapshot_with_origin(&mon, t3, origin, 2, 16.0, ProcessMetrics::default());
+        assert_eq!(frozen.window.capture, Capture::Frozen);
+        assert_eq!(frozen.window.frames.len(), 3);
+        assert!((frozen.window.frames[0].at_ms - 100.0).abs() < 1e-3);
+        assert!((frozen.window.frames[2].at_ms - 300.0).abs() < 1e-3);
+        assert!((frozen.window.latest_input_ms.unwrap() - 7.8).abs() < 1e-6);
     }
 }

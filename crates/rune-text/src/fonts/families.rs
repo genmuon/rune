@@ -55,11 +55,12 @@ pub fn choose_emoji_family(family: Option<&str>) {
     });
 }
 
-/// The slot strings for `sans` and `mono`. Web has no system fonts to fall back on, so its
-/// slots end in the bundled faces.
+/// The slot strings for `sans` and `mono`. On web with `embedded-fonts`, slots end in the
+/// bundled faces before falling through to browser/system fonts; without `embedded-fonts`, the
+/// caller's family lists pass straight through to browser/system fallback.
 pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
     if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
-        (format!("{sans}, Inter"), format!("{mono}, IBM Plex Mono"))
+        super::web_fallback::web_slot_families(sans, mono, cfg!(feature = "embedded-fonts"))
     } else {
         (sans.to_owned(), mono.to_owned())
     }
@@ -75,7 +76,8 @@ impl TextSystem {
             let families = chosen.families.as_ref().map_or(families, |(sans, mono)| (sans.as_str(), mono.as_str()));
             let emoji = chosen.emoji.as_ref().and_then(|e| e.as_deref());
             let (_, scripts) = super::script_fonts::chosen_snapshot();
-            measure::note_fonts_with_emoji(fonts, families, emoji, &scripts);
+            let (_, family_feats) = super::family_features::chosen_snapshot();
+            measure::note_fonts_with_emoji(fonts, families, emoji, &scripts, &family_feats);
             let mut text = TextSystem::new_local(fonts, families);
             text.apply_emoji_family(emoji);
             text.chosen = chosen.epoch;
@@ -233,6 +235,7 @@ impl TextSystem {
     pub fn sync_external_fonts(&mut self) {
         self.follow_language();
         self.follow_script_fonts();
+        self.follow_family_features();
     }
 
     /// Drops every layout, run and measurement shaped so far, for new families or a new
@@ -251,6 +254,8 @@ impl TextSystem {
         self.last_paragraphs = None;
         self.primary_traks.clear();
         self.primary_axes.clear();
+        self.primary_family_features.clear();
+        self.family_feature_blobs.clear();
         self.glyph_cache.clear();
     }
 
@@ -268,11 +273,14 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn families_behind(&self) -> bool {
         if self.isolated {
-            return self.async_fallbacks_ready();
+            return self.full_faces_behind() || self.async_fallbacks_ready();
         }
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
             || self.script_fonts_behind()
+            || self.family_features_behind()
             || self.full_faces_behind()
+            || (self.lazy_pua_behind() && self.has_unresolved_fallback)
+            || self.on_demand_behind()
             || self.async_fallbacks_ready()
     }
 
@@ -298,6 +306,9 @@ impl TextSystem {
             c
         });
         changed |= self.follow_script_fonts();
+        changed |= self.follow_family_features();
+        changed |= self.follow_lazy_pua_registration();
+        changed |= self.follow_on_demand();
         changed
     }
 
@@ -314,7 +325,7 @@ impl TextSystem {
             }?;
             collection.family_name(id).map(str::to_owned)
         };
-        match family {
+        let resolved = match family {
             Family::Sans => family_list(&self.sans, system, &self.sans).into_iter().find_map(&mut find),
             Family::Mono => family_list(&self.mono, system, &self.sans).into_iter().find_map(&mut find),
             Family::Named(list) => named_list(list, system)
@@ -326,7 +337,16 @@ impl TextSystem {
                 .map(|name| FontFamilyName::named(name.as_str()))
                 .chain(family_list(&self.mono, system, &self.sans))
                 .find_map(&mut find),
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if resolved.is_none() {
+            return super::platform_face::FAMILY
+                .iter()
+                .copied()
+                .map(FontFamilyName::named)
+                .find_map(&mut find);
         }
+        resolved
     }
 }
 
@@ -340,7 +360,7 @@ pub fn resolved_family_of(layout: &TextLayout) -> Option<String> {
         TextLayout::Paragraphs(p) => p
             .paragraphs
             .iter()
-            .filter(|para| para.shaped)
+            .filter(|para| para.is_shaped())
             .find_map(|para| layout_resolved_family(&para.layout)),
     }
 }

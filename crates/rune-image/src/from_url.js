@@ -1,5 +1,6 @@
 export const DEFAULT_MAX_FETCH_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+export const DEFAULT_SVG_DECODE_TIMEOUT_MS = 15_000;
 
 const inFlightFetches = new Map();
 
@@ -61,6 +62,7 @@ export async function fetchBytes(
     timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
     cancelId = 0,
     signal = undefined,
+    rejectRedirects = false,
 ) {
     const cap = maxBytes == null ? DEFAULT_MAX_FETCH_BYTES : maxBytes;
     if (typeof cap !== 'number' || !Number.isFinite(cap) || cap < 0) {
@@ -126,12 +128,30 @@ export async function fetchBytes(
     }, timeout);
 
     try {
-        const init = controller ? { signal: controller.signal } : undefined;
+        let init;
+        if (controller || rejectRedirects) {
+            init = {};
+            if (controller) init.signal = controller.signal;
+            if (rejectRedirects) init.redirect = 'error';
+        }
         const fetchPromise = fetch(target, init);
         fetchPromise.then((res) => {
             if (aborted) cancelBody(res?.body);
         }, () => {});
         const response = await raceAbort(fetchPromise);
+        if (rejectRedirects) {
+            const expectedUrl = target.href.split('#')[0];
+            const redirected = Boolean(response.redirected)
+                || response.type === 'opaqueredirect'
+                || (response.status >= 300 && response.status < 400)
+                || (Boolean(response.url) && response.url !== expectedUrl);
+            if (redirected) {
+                await cancelBody(response.body);
+                const err = new Error('HTTP redirects are disallowed');
+                err.runeRedirect = true;
+                throw err;
+            }
+        }
         if (!response.ok) {
             await cancelBody(response.body);
             throw new Error(`HTTP ${response.status}`);
@@ -220,6 +240,18 @@ export async function fetchBytes(
     }
 }
 
+// Like `fetchBytes`, refusing HTTP redirects (`redirect: 'error'` plus response URL guard) so a
+// policy-validated URL cannot redirect to an unvalidated origin or private host.
+export function fetchBytesStrict(
+    url,
+    maxBytes = DEFAULT_MAX_FETCH_BYTES,
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    cancelId = 0,
+    signal = undefined,
+) {
+    return fetchBytes(url, maxBytes, timeoutMs, cancelId, signal, true);
+}
+
 // Encoded image bytes decoded by the browser's own codecs, which run off the main thread:
 // `[width, height, rgba]` with straight-alpha sRGB RGBA bytes, upright by EXIF. Images over
 // `maxSide` a side are refused again after decode as a second guard. It resolves in a task of
@@ -234,8 +266,135 @@ export async function decodeImage(
     resizeWidth = 0,
     resizeHeight = 0,
 ) {
+    if (mime === 'image/svg+xml') {
+        if (resizeWidth > 0 && resizeHeight > 0) {
+            return decodeSvg(bytes, resizeWidth, resizeHeight, maxSide);
+        }
+        return decodeSvgNatural(bytes, maxSide, maxRasterPx);
+    }
     const blob = mime ? new Blob([bytes], { type: mime }) : new Blob([bytes]);
     const reply = await blobRgba(blob, maxSide, maxSourceSide, maxRasterPx, resizeWidth, resizeHeight);
+    await nextTask();
+    return reply;
+}
+
+function validateMaxSide(maxSide) {
+    if (typeof maxSide !== 'number' || !Number.isFinite(maxSide)) {
+        throw new Error('invalid SVG maxSide');
+    }
+    const maxSideInt = Math.trunc(maxSide);
+    if (maxSideInt <= 0) {
+        throw new Error('invalid SVG maxSide');
+    }
+    return maxSideInt;
+}
+
+async function loadSvgImage(copy, timeoutMs, render) {
+    if (typeof globalThis.Image !== 'function') {
+        throw new Error('SVG Image decoding is unavailable in this environment');
+    }
+    const timeout = timeoutMs == null ? DEFAULT_SVG_DECODE_TIMEOUT_MS : timeoutMs;
+    if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
+        throw new RangeError(`invalid timeoutMs: ${timeout}`);
+    }
+    const blob = new Blob([copy], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    try {
+        const img = new globalThis.Image();
+        img.decoding = 'async';
+        let timer = null;
+        try {
+            await new Promise((resolve, reject) => {
+                let settled = false;
+                const finish = (fn, arg) => {
+                    if (settled) return;
+                    settled = true;
+                    if (timer !== null) {
+                        clearTimeout(timer);
+                        timer = null;
+                    }
+                    fn(arg);
+                };
+                timer = setTimeout(() => {
+                    const err = new Error(`SVG decode timed out after ${timeout}ms`);
+                    err.name = 'TimeoutError';
+                    finish(reject, err);
+                }, timeout);
+                img.onload = () => finish(resolve);
+                img.onerror = () => finish(reject, new Error('SVG failed to decode'));
+                img.src = url;
+            });
+            if (!(img.naturalWidth > 0 && img.naturalHeight > 0)) {
+                throw new Error('SVG has zero natural dimensions');
+            }
+            return render(img);
+        } finally {
+            if (timer !== null) clearTimeout(timer);
+            img.onload = null;
+            img.onerror = null;
+            img.src = '';
+        }
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+function drawSvgToRgba(img, outW, outH) {
+    const { context } = createCanvas2d(outW, outH);
+    context.clearRect(0, 0, outW, outH);
+    context.drawImage(img, 0, 0, outW, outH);
+    const data = context.getImageData(0, 0, outW, outH).data;
+    return [outW, outH, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
+}
+
+// Rasterizes validated SVG bytes natively through an isolated browser `<img>` + offscreen 2D
+// canvas at `(targetWidth, targetHeight)`, returning `[width, height, rgba]` (straight-alpha sRGB
+// RGBA8). Loading through `<img>` enforces strict SVG-as-image isolation (zero script execution
+// and zero external subresource fetches) while rasterizing vectors natively at the requested DPI.
+export async function decodeSvg(
+    bytes,
+    targetWidth,
+    targetHeight,
+    maxSide,
+    timeoutMs = DEFAULT_SVG_DECODE_TIMEOUT_MS,
+) {
+    // Copy synchronously out of wasm linear memory before any `await`, since wasm memory growth
+    // or returning from the extern call invalidates the borrowed `Uint8Array` view.
+    const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    const maxSideInt = validateMaxSide(maxSide);
+    if (!Number.isFinite(targetWidth) || !Number.isFinite(targetHeight)) {
+        throw new Error('invalid SVG target dimensions');
+    }
+    const outW = Math.trunc(targetWidth);
+    const outH = Math.trunc(targetHeight);
+    if (outW <= 0 || outH <= 0) {
+        throw new Error('invalid SVG target dimensions');
+    }
+    if (outW > maxSideInt || outH > maxSideInt) {
+        throw new Error(`${outW}×${outH} is over ${maxSideInt} pixels a side`);
+    }
+    const reply = await loadSvgImage(copy, timeoutMs, (img) => drawSvgToRgba(img, outW, outH));
+    await nextTask();
+    return reply;
+}
+
+async function decodeSvgNatural(
+    bytes,
+    maxSide,
+    maxRasterPx = 0,
+    timeoutMs = DEFAULT_SVG_DECODE_TIMEOUT_MS,
+) {
+    const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    const maxSideInt = validateMaxSide(maxSide);
+    const rasterCap = Number.isFinite(maxRasterPx) && Math.trunc(maxRasterPx) > 0
+        ? Math.min(Math.trunc(maxRasterPx), maxSideInt)
+        : maxSideInt;
+    const reply = await loadSvgImage(copy, timeoutMs, (img) => {
+        const natW = Math.max(1, Math.round(img.naturalWidth));
+        const natH = Math.max(1, Math.round(img.naturalHeight));
+        const [outW, outH] = scaledDimensions(natW, natH, rasterCap);
+        return drawSvgToRgba(img, outW, outH);
+    });
     await nextTask();
     return reply;
 }
@@ -305,9 +464,9 @@ export async function decodeAnimatedFrame(session, frameIndex, maxSide) {
             throw err;
         }
         if (!session.canvas || session.width !== width || session.height !== height) {
-            session.canvas = createCanvas(width, height);
-            session.context = session.canvas.getContext('2d', { willReadFrequently: true });
-            if (!session.context) throw new Error('2d canvas context unavailable');
+            const { canvas, context } = createCanvas2d(width, height);
+            session.canvas = canvas;
+            session.context = context;
             session.width = width;
             session.height = height;
         }
@@ -337,10 +496,22 @@ export function closeAnimatedDecoder(session) {
     session.canvas = null;
 }
 
-function createCanvas(width, height) {
-    return typeof OffscreenCanvas === 'function'
-        ? new OffscreenCanvas(width, height)
-        : Object.assign(document.createElement('canvas'), { width, height });
+function createCanvas2d(width, height) {
+    if (typeof OffscreenCanvas === 'function') {
+        try {
+            const canvas = new OffscreenCanvas(width, height);
+            const context = canvas.getContext('2d', { willReadFrequently: true });
+            if (context) return { canvas, context };
+        } catch {}
+    }
+    if (typeof globalThis.document?.createElement === 'function') {
+        const canvas = globalThis.document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        if (context) return { canvas, context };
+    }
+    throw new Error('2d canvas context unavailable');
 }
 
 function scaledDimensions(w, h, maxPx) {
@@ -378,9 +549,7 @@ async function blobRgba(
             ? scaledDimensions(width, height, maxRasterPx)
             : [width, height];
         if (outW > maxSide || outH > maxSide) throw new Error(`${outW}×${outH} is over ${maxSide} pixels a side`);
-        const canvas = createCanvas(outW, outH);
-        const context = canvas.getContext('2d', { willReadFrequently: true });
-        if (!context) throw new Error('2d canvas context unavailable');
+        const { context } = createCanvas2d(outW, outH);
         if (outW !== width || outH !== height) {
             context.drawImage(bitmap, 0, 0, outW, outH);
         } else {

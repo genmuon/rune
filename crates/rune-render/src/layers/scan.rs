@@ -151,7 +151,7 @@ impl Renderer {
     /// The compositor must also compare renderer identity, instances and frame settings.
     pub fn prefix_resources(&self, end: u32) -> Option<(u64, u64, bool)> {
         if end > self.count
-            || self.surfaces.as_ref().is_some_and(|s| !s.is_empty())
+            || self.has_any_surfaces()
             || !self.layers.pending_backdrop_filters.is_empty()
         {
             return None;
@@ -169,7 +169,11 @@ impl Renderer {
                 return None;
             }
         }
-        Some((self.layers.atlas_content_gen, self.layers.image_content_gen, self.lcd_frame))
+        Some((
+            self.layers.atlas_content_gen,
+            self.layers.image_content_gen,
+            self.lcd_frame,
+        ))
     }
 
     pub fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {

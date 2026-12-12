@@ -74,6 +74,23 @@ pub(super) struct PlanGuard {
 }
 
 impl Renderer {
+    /// Glyph and image atlas generations and LCD mode for a compositor retaining the
+    /// painted prefix `0..end` after preparation. Returns `None` for a cut through a
+    /// layer or for inputs outside the instance stream that can change independently.
+    /// The caller must also compare the renderer identity, instances, frame settings,
+    /// and any custom effect inputs before reusing pixels.
+    pub fn prefix_resources(&self, end: u32) -> Option<(u64, u64, bool)> {
+        if end > self.count || self.surfaces.as_ref().is_some_and(|s| s.len() != 0) {
+            return None;
+        }
+        for l in &self.layers.plan {
+            if l.begin < end && (l.end >= end || l.cache.is_some() || l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some()) {
+                return None;
+            }
+        }
+        Some((self.layers.atlas_content_gen, self.layers.image_content_gen, self.lcd_frame))
+    }
+
     pub(super) fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
         let bits = |feature| match self.breakers.health(feature) {
             breaker::Health::Untried => 0u8,

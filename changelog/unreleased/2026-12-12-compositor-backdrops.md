@@ -1,0 +1,1 @@
+- Custom compositors can bound effect backdrop copies with `El::effect_backdrop_reach` and check `Renderer::prefix_resources` before reusing a prepared background. Isolated layers still copy their full target.

@@ -169,6 +169,10 @@ impl Renderer {
         /// Forces full bit-for-bit `[0..prefix_len)` shadow comparison whenever a prefix skip fires,
         /// even when `debug_assertions` are disabled.
         core_mut pub fn set_strict_upload_prefix_check(&mut self, strict: bool);
+        /// Glyph and image atlas generations and LCD mode for a prepared prefix.
+        /// Returns None for cuts through layers or independently changing inputs.
+        /// Compare renderer identity, instances, frame settings and custom effects separately.
+        core pub fn prefix_resources(&self, end: u32) -> Option<(u64, u64, bool)>;
         core pub fn uber_shader(&self) -> &'static str;
         core pub fn attach_text(&self, atlas: &mut Atlas);
         #[cfg(any(target_arch = "wasm32", test))]

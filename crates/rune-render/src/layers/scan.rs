@@ -147,6 +147,31 @@ impl Renderer {
         }
     }
 
+    /// Resource generations for the prepared range 0..end, if its inputs can be tracked.
+    /// The compositor must also compare renderer identity, instances and frame settings.
+    pub fn prefix_resources(&self, end: u32) -> Option<(u64, u64, bool)> {
+        if end > self.count
+            || self.surfaces.as_ref().is_some_and(|s| !s.is_empty())
+            || !self.layers.pending_backdrop_filters.is_empty()
+        {
+            return None;
+        }
+        for layer in &self.layers.plan {
+            if layer.begin < end
+                && (layer.end >= end
+                    || layer.cache.is_some()
+                    || layer.shader.is_some()
+                    || layer.mask.is_some()
+                    || layer.motion_blur.is_some()
+                    || layer.scroll_fade_blur.is_some()
+                    || layer.drop_shadow.is_some())
+            {
+                return None;
+            }
+        }
+        Some((self.layers.atlas_content_gen, self.layers.image_content_gen, self.lcd_frame))
+    }
+
     pub fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
         let lost_gen = self
             .uploads

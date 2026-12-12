@@ -66,6 +66,7 @@ mod scroll;
 mod sources;
 #[cfg(feature = "runtime")]
 mod task;
+#[cfg(feature = "compiler")]
 mod transform;
 #[cfg(feature = "runtime")]
 mod ui;
@@ -90,6 +91,8 @@ pub use bridge::Session;
 pub use bridge::Val;
 #[cfg(feature = "runtime")]
 pub use bridge::ValHandle;
+#[cfg(feature = "runtime")]
+pub use bridge::key_pool_retained_bytes;
 #[cfg(feature = "runtime")]
 pub use data::Data;
 pub use error::ErrorKind;
@@ -133,7 +136,10 @@ pub use sources::ENTRY_JSX;
 pub use sources::ENTRY_TS;
 pub use sources::ENTRY_TSX;
 pub use sources::Sources;
+#[cfg(feature = "compiler")]
 pub use sources::precompile_module;
+#[cfg(feature = "compiler")]
+pub use sources::precompile_module_stripped;
 #[cfg(feature = "runtime")]
 pub use ui::Palette;
 #[cfg(feature = "runtime")]
@@ -152,6 +158,10 @@ pub use ui::host::Prop;
 pub use ui::props::prop_names;
 #[cfg(feature = "runtime")]
 pub use vm::Host;
+#[cfg(feature = "runtime")]
+pub use vm::boot_image_retained_bytes;
+#[cfg(feature = "runtime")]
+pub use vm::boot_image_retained_bytes_dedup;
 #[cfg(feature = "runtime")]
 pub use workers::BudgetExceeded;
 #[cfg(feature = "runtime")]

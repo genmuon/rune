@@ -20,9 +20,7 @@ pub fn is_valid_git_sha(sha: &str) -> bool {
     (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parses a remote Git URL into canonical lowercase `(host, path)` with trailing `/` and
-/// optional `.git` stripped. Returns `None` for local paths and `file://` URLs.
-pub fn canonical_git_repo(url: &str) -> Option<(String, String)> {
+fn parse_git_repo_parts(url: &str) -> Option<(&str, &str)> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
@@ -49,7 +47,7 @@ pub fn canonical_git_repo(url: &str) -> Option<(String, String)> {
         if host.is_empty() || norm_path.is_empty() {
             return None;
         }
-        return Some((host.to_ascii_lowercase(), norm_path.to_ascii_lowercase()));
+        return Some((host, norm_path));
     }
 
     // SCP-like syntax: `[user@]host:owner/repo[.git]` (skip single-letter Windows drive prefixes).
@@ -62,12 +60,20 @@ pub fn canonical_git_repo(url: &str) -> Option<(String, String)> {
     if host.is_empty() || norm_path.is_empty() {
         return None;
     }
+    Some((host, norm_path))
+}
+
+/// Parses a remote Git URL into canonical lowercase `(host, path)` with trailing `/` and
+/// optional `.git` stripped. Returns `None` for local paths and `file://` URLs.
+pub fn canonical_git_repo(url: &str) -> Option<(String, String)> {
+    let (host, norm_path) = parse_git_repo_parts(url)?;
     Some((host.to_ascii_lowercase(), norm_path.to_ascii_lowercase()))
 }
 
 fn strip_repo_path(path: &str) -> &str {
     let mut s = path.trim().trim_matches('/');
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
+    // Byte compare: a `str` slice at `len - 4` panics when that lands inside a multi-byte char.
+    if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".git") {
         s = &s[..s.len() - 4];
     }
     s.trim_matches('/')
@@ -75,15 +81,18 @@ fn strip_repo_path(path: &str) -> &str {
 
 /// Returns `true` when `url` points directly to the upstream `anomalyco/rune` GitHub repository.
 pub fn is_upstream_rune_url(url: &str) -> bool {
-    canonical_git_repo(url)
-        .is_some_and(|(host, path)| host == "github.com" && path == "anomalyco/rune")
+    parse_git_repo_parts(url).is_some_and(|(host, path)| {
+        host.eq_ignore_ascii_case("github.com") && path.eq_ignore_ascii_case("anomalyco/rune")
+    })
 }
 
 /// Returns `true` when `a` and `b` identify the same Git repository (ignoring protocol,
 /// credentials, trailing slash, and `.git` suffix).
 pub fn same_repo_url(a: &str, b: &str) -> bool {
-    match (canonical_git_repo(a), canonical_git_repo(b)) {
-        (Some(ca), Some(cb)) => ca == cb,
+    match (parse_git_repo_parts(a), parse_git_repo_parts(b)) {
+        (Some((ha, pa)), Some((hb, pb))) => {
+            ha.eq_ignore_ascii_case(hb) && pa.eq_ignore_ascii_case(pb)
+        }
         _ => strip_repo_path(a).eq_ignore_ascii_case(strip_repo_path(b)),
     }
 }
@@ -143,7 +152,7 @@ pub fn upstream_dev_rev(dir: &Path) -> UpstreamRevLookup {
         };
     };
 
-    let mut matching: Vec<String> = remotes_raw
+    let mut matching: Vec<&str> = remotes_raw
         .lines()
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -151,18 +160,17 @@ pub fn upstream_dev_rev(dir: &Path) -> UpstreamRevLookup {
             git_stdout(dir, &["remote", "get-url", name])
                 .is_some_and(|url| is_upstream_rune_url(&url))
         })
-        .map(ToString::to_string)
         .collect();
 
-    matching.sort_by_key(|name| match name.as_str() {
+    matching.sort_by_key(|&name| match name {
         "upstream" => 0u8,
         "origin" => 1u8,
         _ => 2u8,
     });
 
-    for remote in &matching {
+    for remote in matching {
         for suffix in ["dev", "HEAD"] {
-            let ref_name = format!("refs/remotes/{remote}/{suffix}");
+            let ref_name = ["refs/remotes/", remote, "/", suffix].concat();
             push_git_watch_path(dir, &ref_name, &mut watch_paths);
 
             let Some(ref_sha) = git_stdout(dir, &["rev-parse", "--verify", "--quiet", &ref_name])
@@ -190,7 +198,6 @@ pub fn upstream_dev_rev(dir: &Path) -> UpstreamRevLookup {
 
 /// Extracts the commit SHA for `refs/heads/<branch>` from `git ls-remote` stdout.
 pub fn parse_ls_remote_rev(stdout: &str, branch: &str) -> Option<String> {
-    let target_ref = format!("refs/heads/{branch}");
     for line in stdout.lines() {
         let mut parts = line.split_whitespace();
         let Some(sha) = parts.next() else {
@@ -199,7 +206,7 @@ pub fn parse_ls_remote_rev(stdout: &str, branch: &str) -> Option<String> {
         let Some(ref_name) = parts.next() else {
             continue;
         };
-        if ref_name == target_ref && is_valid_git_sha(sha) {
+        if ref_name.strip_prefix("refs/heads/") == Some(branch) && is_valid_git_sha(sha) {
             return Some(sha.to_string());
         }
     }
@@ -259,7 +266,7 @@ fn push_git_watch_path(dir: &Path, git_rel: &str, out: &mut Vec<PathBuf>) {
     let Some(raw) = git_stdout(dir, &["rev-parse", "--git-path", git_rel]) else {
         return;
     };
-    let path = PathBuf::from(&raw);
+    let path = PathBuf::from(raw);
     let resolved = if path.is_absolute() {
         path
     } else {

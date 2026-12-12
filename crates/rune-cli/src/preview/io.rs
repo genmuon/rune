@@ -15,17 +15,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::CliError;
 use crate::args::PreviewArgs;
 
-use super::bundle::{
-    InteractiveInput, NamedBytes, load_manifest, parse_action_script_json, verify_bundle_assets,
-};
+use super::bundle::{NamedBytes, load_manifest, parse_action_script_json, verify_bundle_assets};
 use super::diff::split_exported_html;
 use super::fs_safe::{
     ByteBudget, check_no_symlink_dir, check_no_symlink_within, is_symlink_or_reparse,
-    read_file_with_budget, read_string_bounded, read_string_with_budget,
+    read_file_with_budget, read_string_bounded, read_string_with_budget, try_read_file_with_budget,
+    try_read_string_with_budget,
 };
 use super::manifest::{
-    ActionStep, FORMAT_ID, MAX_ASSET_DEPTH, MAX_ASSETS, MAX_MANIFEST_BYTES, MAX_SINGLE_ASSET_BYTES,
-    MAX_VIEWPORTS, PreviewTheme, is_safe_path_segment, is_safe_relative_asset_path,
+    ActionStep, FORMAT_ID, MAX_MANIFEST_BYTES, MAX_SINGLE_ASSET_BYTES, MAX_VIEWPORTS, PreviewTheme,
+    is_safe_relative_asset_path,
 };
 use super::{DEFAULT_WIDTH_PX, ValidatedInputs};
 
@@ -42,6 +41,7 @@ pub(super) struct LoadedViewport {
     pub(super) omitted_secure_nodes: usize,
 }
 
+#[derive(Default)]
 pub(super) struct LoadedSide {
     pub(super) viewports: BTreeMap<u32, LoadedViewport>,
     pub(super) inherited_rev: Option<String>,
@@ -55,26 +55,22 @@ pub(super) fn acquire_head(
     args: &PreviewArgs,
     budget: &mut ByteBudget,
 ) -> Result<LoadedSide, CliError> {
+    let explicit_widths = validated.explicit_widths.then(|| validated.widths.clone());
     if let Some(head_dir) = args.head.as_deref() {
-        let widths = if validated.explicit_widths {
-            validated.widths.clone()
-        } else {
-            discover_widths_in_dir(head_dir)?
-        };
+        let widths = explicit_widths.map_or_else(|| discover_widths_in_dir(head_dir), Ok)?;
         return load_side_from_dir(head_dir, &widths, validated.height_px, "head", budget);
     }
 
-    let widths = if validated.explicit_widths {
-        validated.widths.clone()
-    } else {
-        vec![DEFAULT_WIDTH_PX]
-    };
+    let widths = explicit_widths.unwrap_or_else(|| vec![DEFAULT_WIDTH_PX]);
     let scene_name = args.scene.as_deref().unwrap_or(&validated.story);
 
     if let Some(app_bin) = args.app_bin.as_deref() {
-        let mut side = capture_with_app_bin(app_bin, scene_name, &widths, validated, budget)?;
-        side.live_html_capture = true;
-        return Ok(side);
+        let messages = (
+            format!("failed to run {}", app_bin.display()),
+            format!("static export failed for {}", app_bin.display()),
+        );
+        let command = || Command::new(app_bin);
+        return capture_widths(scene_name, &widths, validated, budget, messages, command);
     }
 
     let has_cargo_opts = args.manifest_path.is_some()
@@ -82,9 +78,12 @@ pub(super) fn acquire_head(
         || args.bin.is_some()
         || !args.features.is_empty();
     if has_cargo_opts {
-        let mut side = capture_with_cargo(args, scene_name, &widths, validated, budget)?;
-        side.live_html_capture = true;
-        return Ok(side);
+        let messages = (
+            "failed to invoke `cargo run`".to_owned(),
+            "`cargo run` static export failed".to_owned(),
+        );
+        let command = || cargo_run_command(args);
+        return capture_widths(scene_name, &widths, validated, budget, messages, command);
     }
 
     Err(CliError::usage(
@@ -146,17 +145,21 @@ impl Drop for TempCaptureDir {
     }
 }
 
-fn capture_with_app_bin(
-    app_bin: &Path,
+/// Runs `command` once per width to export static HTML into a private temporary directory,
+/// then loads the exported files as a live head capture. `messages` prefixes the spawn and
+/// non-zero exit errors.
+fn capture_widths(
     scene: &str,
     widths: &[u32],
     validated: &ValidatedInputs,
     budget: &mut ByteBudget,
+    (spawn_failed, export_failed): (String, String),
+    command: impl Fn() -> Command,
 ) -> Result<LoadedSide, CliError> {
     let tmp = TempCaptureDir::new()?;
     for &w in widths {
         let out_file = tmp.path().join(format!("w{w}.html"));
-        let status = Command::new(app_bin)
+        let output = command()
             .args(build_html_export_flags(
                 scene,
                 &out_file,
@@ -166,63 +169,38 @@ fn capture_with_app_bin(
                 validated.theme,
             ))
             .output()
-            .map_err(|e| CliError::new(format!("failed to run {}: {e}", app_bin.display())))?;
-        if !status.status.success() {
-            let stderr = String::from_utf8_lossy(&status.stderr).trim().to_owned();
-            return Err(CliError::new(format!(
-                "static export failed for {} at {w}px (status {}): {stderr}",
-                app_bin.display(),
-                status.status
-            )));
-        }
-    }
-    load_side_from_dir(tmp.path(), widths, validated.height_px, "head", budget)
-}
-
-fn capture_with_cargo(
-    args: &PreviewArgs,
-    scene: &str,
-    widths: &[u32],
-    validated: &ValidatedInputs,
-    budget: &mut ByteBudget,
-) -> Result<LoadedSide, CliError> {
-    let tmp = TempCaptureDir::new()?;
-    for &w in widths {
-        let out_file = tmp.path().join(format!("w{w}.html"));
-        let mut cmd = Command::new("cargo");
-        cmd.arg("run");
-        if let Some(manifest) = args.manifest_path.as_deref() {
-            cmd.arg("--manifest-path").arg(manifest);
-        }
-        if let Some(pkg) = args.package.as_deref() {
-            cmd.arg("--package").arg(pkg);
-        }
-        if let Some(bin) = args.bin.as_deref() {
-            cmd.arg("--bin").arg(bin);
-        }
-        if !args.features.is_empty() {
-            cmd.arg("--features").arg(args.features.join(","));
-        }
-        cmd.arg("--").args(build_html_export_flags(
-            scene,
-            &out_file,
-            w,
-            validated.height_px,
-            validated.scale,
-            validated.theme,
-        ));
-        let output = cmd
-            .output()
-            .map_err(|e| CliError::new(format!("failed to invoke `cargo run`: {e}")))?;
+            .map_err(|e| CliError::new(format!("{spawn_failed}: {e}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             return Err(CliError::new(format!(
-                "`cargo run` static export failed at {w}px (status {}): {stderr}",
+                "{export_failed} at {w}px (status {}): {stderr}",
                 output.status
             )));
         }
     }
-    load_side_from_dir(tmp.path(), widths, validated.height_px, "head", budget)
+    let mut side = load_side_from_dir(tmp.path(), widths, validated.height_px, "head", budget)?;
+    side.live_html_capture = true;
+    Ok(side)
+}
+
+/// `cargo run [--manifest-path ..] [--package ..] [--bin ..] [--features ..] --`.
+fn cargo_run_command(args: &PreviewArgs) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.arg("run");
+    if let Some(manifest) = args.manifest_path.as_deref() {
+        cmd.arg("--manifest-path").arg(manifest);
+    }
+    if let Some(pkg) = args.package.as_deref() {
+        cmd.arg("--package").arg(pkg);
+    }
+    if let Some(bin) = args.bin.as_deref() {
+        cmd.arg("--bin").arg(bin);
+    }
+    if !args.features.is_empty() {
+        cmd.arg("--features").arg(args.features.join(","));
+    }
+    cmd.arg("--");
+    cmd
 }
 
 /// Builds the per-width `--html` flags passed to a Rune app binary.
@@ -238,7 +216,7 @@ pub fn build_html_export_flags(
         "--scene".to_owned(),
         scene.to_owned(),
         "--html".to_owned(),
-        out_file.to_string_lossy().to_string(),
+        out_file.to_string_lossy().into_owned(),
         "--size".to_owned(),
         format!("{width_px}x{height_px}"),
         "--scale".to_owned(),
@@ -261,24 +239,19 @@ fn discover_widths_in_dir(dir: &Path) -> Result<Vec<u32>, CliError> {
         let entry = entry.map_err(|e| {
             CliError::new(format!("failed to read entry in {}: {e}", dir.display()))
         })?;
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-            continue;
-        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if let Some(stem) = name_str.strip_suffix(".html") {
-            let digits = stem.strip_prefix('w').unwrap_or(stem);
-            if let Ok(w) = digits.parse::<u32>()
-                && w > 0
-            {
-                found.push(w);
-            }
+        let Some(stem) = name_str.strip_suffix(".html") else {
+            continue;
+        };
+        let digits = stem.strip_prefix('w').unwrap_or(stem);
+        let Ok(w) = digits.parse::<u32>() else {
+            continue;
+        };
+        if w > 0 && entry_is_regular_non_symlink(&entry) {
+            found.push(w);
         }
     }
     found.sort_unstable();
@@ -291,21 +264,14 @@ fn discover_widths_in_dir(dir: &Path) -> Result<Vec<u32>, CliError> {
         )));
     }
     if found.is_empty() {
-        Ok(vec![DEFAULT_WIDTH_PX])
-    } else {
-        Ok(found)
+        found.push(DEFAULT_WIDTH_PX);
     }
+    Ok(found)
 }
 
 fn is_existing_preview_bundle(dir: &Path) -> bool {
-    if check_no_symlink_dir(dir).is_err() {
-        return false;
-    }
-    let Ok(manifest_path) = check_no_symlink_within(dir, "manifest.json") else {
-        return false;
-    };
     let limit = u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
-    read_string_bounded(&manifest_path, limit)
+    read_string_bounded(&dir.join("manifest.json"), limit)
         .ok()
         .is_some_and(|raw| raw.contains(FORMAT_ID))
 }
@@ -326,43 +292,19 @@ pub(super) fn load_side_from_dir(
 
     let mut viewports = BTreeMap::new();
     for &w in widths {
-        let per_width_html = find_regular_file(dir, &[&format!("w{w}.html"), &format!("{w}.html")]);
-        let (html, css) = if let Some(path) = per_width_html {
-            let raw = read_string_with_budget(&path, MAX_SINGLE_ASSET_BYTES, budget)
-                .map_err(CliError::new)?;
+        let page_css = ["page.css", "style.css"];
+        let (html, css) = if let Some(raw) = read_width_string(dir, w, "html", budget)? {
             let (body, inline_css) = split_exported_html(&raw);
-            let sidecar_css = find_regular_file(dir, &[&format!("w{w}.css"), &format!("{w}.css")])
-                .map(|p| {
-                    read_string_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
-                        .map_err(CliError::new)
-                })
-                .transpose()?
-                .unwrap_or_default();
+            let sidecar_css = read_width_string(dir, w, "css", budget)?.unwrap_or_default();
             (body, join_css(&inline_css, &sidecar_css))
-        } else if let Some(body_path) = find_regular_file(dir, &["body.html"]) {
-            let body = read_string_with_budget(&body_path, MAX_SINGLE_ASSET_BYTES, budget)
-                .map_err(CliError::new)?;
-            let css = find_regular_file(dir, &["page.css", "style.css"])
-                .map(|p| {
-                    read_string_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
-                        .map_err(CliError::new)
-                })
-                .transpose()?
-                .unwrap_or_default();
+        } else if let Some(body) = read_first_string(dir, &["body.html"], budget)? {
+            let css = read_first_string(dir, &page_css, budget)?.unwrap_or_default();
             (body, css)
-        } else if let Some(page_path) =
-            find_regular_file(dir, &["index.html", "page.html", "story.html"])
+        } else if let Some(raw) =
+            read_first_string(dir, &["index.html", "page.html", "story.html"], budget)?
         {
-            let raw = read_string_with_budget(&page_path, MAX_SINGLE_ASSET_BYTES, budget)
-                .map_err(CliError::new)?;
             let (body, inline_css) = split_exported_html(&raw);
-            let sidecar_css = find_regular_file(dir, &["page.css", "style.css"])
-                .map(|p| {
-                    read_string_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
-                        .map_err(CliError::new)
-                })
-                .transpose()?
-                .unwrap_or_default();
+            let sidecar_css = read_first_string(dir, &page_css, budget)?.unwrap_or_default();
             (body, join_css(&inline_css, &sidecar_css))
         } else {
             return Err(CliError::new(format!(
@@ -388,10 +330,7 @@ pub(super) fn load_side_from_dir(
 
     Ok(LoadedSide {
         viewports,
-        inherited_rev: None,
-        inherited_ref: None,
-        missing_widths: Vec::new(),
-        live_html_capture: false,
+        ..LoadedSide::default()
     })
 }
 
@@ -420,15 +359,8 @@ fn load_side_from_existing_bundle(
         let still = match vp.head_still.as_deref() {
             Some(rel) => {
                 let p = resolve_safe_bundle_asset(dir, rel)?;
-                let bytes = read_file_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
-                    .map_err(CliError::new)?;
                 let name = rel.rsplit('/').next().unwrap_or(rel).to_owned();
-                let media_type = media_type_for_path(&p).to_owned();
-                Some(NamedBytes {
-                    name,
-                    media_type,
-                    bytes,
-                })
+                Some(read_named_file(name, &p, budget)?)
             }
             None => None,
         };
@@ -463,7 +395,22 @@ fn load_side_from_existing_bundle(
         inherited_rev: manifest.scenario.git.head_rev,
         inherited_ref: manifest.scenario.git.head_ref,
         missing_widths,
-        live_html_capture: false,
+        ..LoadedSide::default()
+    })
+}
+
+/// Reads `path` within the asset budget as `name`, typed by its extension.
+pub(super) fn read_named_file(
+    name: String,
+    path: &Path,
+    budget: &mut ByteBudget,
+) -> Result<NamedBytes, CliError> {
+    let bytes =
+        read_file_with_budget(path, MAX_SINGLE_ASSET_BYTES, budget).map_err(CliError::new)?;
+    Ok(NamedBytes {
+        name,
+        media_type: media_type_for_path(path).to_owned(),
+        bytes,
     })
 }
 
@@ -489,9 +436,9 @@ fn load_optional_still(
     ];
     for name in &candidates {
         let p = dir.join(name);
-        if is_regular_non_symlink(&p) {
-            let bytes =
-                read_file_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget).map_err(CliError::new)?;
+        if let Some(bytes) =
+            try_read_file_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget).map_err(CliError::new)?
+        {
             return Ok(Some(NamedBytes {
                 name: name.clone(),
                 media_type: media_type_for_path(&p).to_owned(),
@@ -508,203 +455,18 @@ pub(super) fn read_action_script(path: &Path) -> Result<Vec<ActionStep>, CliErro
     parse_action_script_json(&raw).map_err(CliError::new)
 }
 
-/// Recursively loads a standalone `wasm-bindgen` web build directory, rejecting symlinks and
-/// junctions at every depth, validating every path segment (including trailing dots and Windows
-/// reserved device names), preserving nested relative paths such as
-/// `snippets/<hash>/src/platform/web/bridge.js`, and enforcing the running [`ByteBudget`].
-pub(super) fn load_interactive_dir(
-    dir: &Path,
-    requires_jspi: bool,
-    requires_webgpu: bool,
-    supports_webgl2: bool,
-    budget: &mut ByteBudget,
-) -> Result<InteractiveInput, CliError> {
-    check_no_symlink_dir(dir)
-        .map_err(|e| CliError::new(format!("interactive directory invalid: {e}")))?;
-
-    let max_depth = MAX_ASSET_DEPTH.saturating_sub(1);
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    collect_interactive_files(dir, "", 1, max_depth, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let wasm_candidates: Vec<(String, PathBuf)> = files
-        .iter()
-        .filter(|(rel, _)| !rel.contains('/') && rel.ends_with(".wasm"))
-        .cloned()
-        .collect();
-    let (wasm_rel, wasm_path) = match wasm_candidates.as_slice() {
-        [] => {
-            return Err(CliError::new(format!(
-                "interactive directory {} contains no top-level .wasm file",
-                dir.display()
-            )));
-        }
-        [single] => single.clone(),
-        many => many
-            .iter()
-            .find(|(n, _)| n.ends_with("_bg.wasm"))
-            .cloned()
-            .ok_or_else(|| {
-                CliError::new(format!(
-                    "interactive directory {} contains multiple .wasm files without a unique *_bg.wasm entry",
-                    dir.display()
-                ))
-            })?,
-    };
-
-    let stem_base = wasm_rel
-        .strip_suffix("_bg.wasm")
-        .or_else(|| wasm_rel.strip_suffix(".wasm"))
-        .unwrap_or("story");
-    let preferred_js = format!("{stem_base}.js");
-    let top_js: Vec<(String, PathBuf)> = files
-        .iter()
-        .filter(|(rel, _)| !rel.contains('/') && (rel.ends_with(".js") || rel.ends_with(".mjs")))
-        .cloned()
-        .collect();
-    let (js_rel, js_path) = top_js
-        .iter()
-        .find(|(n, _)| *n == preferred_js)
-        .or_else(|| top_js.iter().find(|(n, _)| n == "index.js"))
-        .or_else(|| (top_js.len() == 1).then(|| &top_js[0]))
-        .cloned()
-        .ok_or_else(|| {
-            CliError::new(format!(
-                "interactive directory {} is missing matching top-level JS entry module (expected {preferred_js})",
-                dir.display()
-            ))
-        })?;
-
-    let wasm = NamedBytes {
-        name: wasm_rel.clone(),
-        media_type: "application/wasm".to_owned(),
-        bytes: read_file_with_budget(&wasm_path, MAX_SINGLE_ASSET_BYTES, budget)
-            .map_err(CliError::new)?,
-    };
-    let entry_js = NamedBytes {
-        name: js_rel.clone(),
-        media_type: "text/javascript; charset=utf-8".to_owned(),
-        bytes: read_file_with_budget(&js_path, MAX_SINGLE_ASSET_BYTES, budget)
-            .map_err(CliError::new)?,
-    };
-
-    let mut support_files = Vec::new();
-    for (rel, path) in files {
-        if rel == wasm_rel || rel == js_rel {
-            continue;
-        }
-        let media_type = media_type_for_path(&path).to_owned();
-        let bytes =
-            read_file_with_budget(&path, MAX_SINGLE_ASSET_BYTES, budget).map_err(CliError::new)?;
-        support_files.push(NamedBytes {
-            name: rel,
-            media_type,
-            bytes,
-        });
-    }
-
-    Ok(InteractiveInput {
-        entry_js,
-        wasm,
-        support_files,
-        requires_jspi,
-        requires_webgpu,
-        supports_webgl2,
-    })
-}
-
-fn collect_interactive_files(
-    dir: &Path,
-    rel_prefix: &str,
-    depth: usize,
-    max_depth: usize,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<(), CliError> {
-    if depth > max_depth {
-        return Err(CliError::new(format!(
-            "interactive directory nesting exceeds maximum depth {max_depth} at {}",
-            dir.display()
-        )));
-    }
-    let entries = fs::read_dir(dir)
-        .map_err(|e| CliError::new(format!("failed to read {}: {e}", dir.display())))?;
-    let mut children: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| {
-            CliError::new(format!("failed to read entry in {}: {e}", dir.display()))
-        })?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            return Err(CliError::new(format!(
-                "non-UTF-8 entry name inside interactive dir: {}",
-                entry.path().display()
-            )));
-        };
-        children.push((name, entry.path()));
-    }
-    children.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (name, path) in children {
-        if name.starts_with('.') {
-            continue;
-        }
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| CliError::new(format!("failed to stat {}: {e}", path.display())))?;
-        if is_symlink_or_reparse(&meta) {
-            return Err(CliError::new(format!(
-                "refusing to bundle symlink or junction inside interactive dir: {}",
-                path.display()
-            )));
-        }
-        let is_top = rel_prefix.is_empty();
-        if meta.file_type().is_file()
-            && (name.ends_with(".map")
-                || name.ends_with(".d.ts")
-                || (is_top && (name == "index.html" || name == "manifest.json")))
-        {
-            continue;
-        }
-        if !is_safe_path_segment(&name, true) {
-            return Err(CliError::new(format!(
-                "unsafe path segment {name:?} inside interactive dir {}",
-                path.display()
-            )));
-        }
-        let rel = if is_top {
-            name
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
-        if meta.file_type().is_dir() {
-            collect_interactive_files(&path, &rel, depth + 1, max_depth, out)?;
-        } else if meta.file_type().is_file() {
-            out.push((rel, path));
-            if out.len() > MAX_ASSETS {
-                return Err(CliError::new(format!(
-                    "interactive directory exceeds maximum {MAX_ASSETS} files"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn ensure_safe_out_dir(out_dir: &Path, force: bool) -> Result<(), CliError> {
-    match fs::symlink_metadata(out_dir) {
+    let meta = match fs::symlink_metadata(out_dir) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(CliError::new(format!(
-                "output path {}: {err}",
-                out_dir.display()
-            )));
+        meta => {
+            meta.map_err(|err| CliError::new(format!("output path {}: {err}", out_dir.display())))?
         }
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                return Err(CliError::new(format!(
-                    "output path {} must be a real directory (refusing to overwrite file, symlink, or junction)",
-                    out_dir.display()
-                )));
-            }
-        }
+    };
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+        return Err(CliError::new(format!(
+            "output path {} must be a real directory (refusing to overwrite file, symlink, or junction)",
+            out_dir.display()
+        )));
     }
     let mut entries = fs::read_dir(out_dir)
         .map_err(|e| CliError::new(format!("failed to read {}: {e}", out_dir.display())))?;
@@ -718,25 +480,67 @@ pub(super) fn ensure_safe_out_dir(out_dir: &Path, force: bool) -> Result<(), Cli
     )))
 }
 
-fn find_regular_file(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    names
-        .iter()
-        .map(|n| dir.join(n))
-        .find(|p| is_regular_non_symlink(p))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirEntryKind {
+    File,
+    Dir,
+    SymlinkOrReparse,
+    Other,
 }
 
-fn is_regular_non_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .ok()
-        .is_some_and(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
+pub(super) fn classify_dir_entry(entry: &fs::DirEntry) -> io::Result<DirEntryKind> {
+    let ft = entry.file_type()?;
+    if ft.is_symlink() {
+        return Ok(DirEntryKind::SymlinkOrReparse);
+    }
+    #[cfg(windows)]
+    if is_symlink_or_reparse(&entry.metadata()?) {
+        return Ok(DirEntryKind::SymlinkOrReparse);
+    }
+    if ft.is_dir() {
+        Ok(DirEntryKind::Dir)
+    } else if ft.is_file() {
+        Ok(DirEntryKind::File)
+    } else {
+        Ok(DirEntryKind::Other)
+    }
+}
+
+fn entry_is_regular_non_symlink(entry: &fs::DirEntry) -> bool {
+    classify_dir_entry(entry).is_ok_and(|kind| kind == DirEntryKind::File)
+}
+
+fn read_first_string(
+    dir: &Path,
+    names: &[&str],
+    budget: &mut ByteBudget,
+) -> Result<Option<String>, CliError> {
+    for name in names {
+        let path = dir.join(name);
+        if let Some(text) = try_read_string_with_budget(&path, MAX_SINGLE_ASSET_BYTES, budget)
+            .map_err(CliError::new)?
+        {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
+/// Reads `w{width}.{ext}`, falling back to `{width}.{ext}`.
+fn read_width_string(
+    dir: &Path,
+    width: u32,
+    ext: &str,
+    budget: &mut ByteBudget,
+) -> Result<Option<String>, CliError> {
+    let names = [format!("w{width}.{ext}"), format!("{width}.{ext}")];
+    read_first_string(dir, &[names[0].as_str(), names[1].as_str()], budget)
 }
 
 fn join_css(a: &str, b: &str) -> String {
-    match (a.trim().is_empty(), b.trim().is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => a.trim().to_owned(),
-        (true, false) => b.trim().to_owned(),
-        (false, false) => format!("{}\n{}", a.trim(), b.trim()),
+    match (a.trim(), b.trim()) {
+        ("", only) | (only, "") => only.to_owned(),
+        (a, b) => format!("{a}\n{b}"),
     }
 }
 

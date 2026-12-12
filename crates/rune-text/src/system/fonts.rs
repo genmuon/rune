@@ -82,35 +82,15 @@ impl TextSystem {
             Some(parts.state),
             families,
             is_default,
+            parts.has_embedded_inter,
         )
     }
 
     fn new_isolated(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut family_aliases = fonts::aliases::FamilyAliases::default();
-        let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
-        let mut registered = Vec::new();
-        for data in list {
-            let mut added = face_weights::register(&mut collection, &mut family_aliases, data);
-            added.sort_unstable();
-            registered.extend(added);
-        }
-        // A web app's own fonts first: the embedded faces fill in only a family it brought none
-        // of, so they never stand in for its own, and the full Inter faces are fetched only when
-        // the embedded Inter is in use.
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-        {
-            let fill: Vec<bool> = default_fonts::DEFAULT_FAMILIES
-                .iter()
-                .map(|f| fonts.is_empty() || family_aliases.resolve_id(&mut collection, f).is_none())
-                .collect();
-            for (data, _) in DEFAULT_FONTS.iter().zip(&fill).filter(|(_, fill)| **fill && !fonts.is_empty()) {
-                face_weights::register(&mut collection, &mut family_aliases, data);
-            }
-            if fill[0] {
-                full_faces::note_embedded_inter();
-            }
-        }
+        let (registered, has_embedded_inter) =
+            fonts::default_fonts::register_boot_fonts(&mut collection, &mut family_aliases, fonts);
         // In a browser, the face the page draws what no other font has (`platform_face`).
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         platform_face::register(&mut collection);
@@ -123,6 +103,7 @@ impl TextSystem {
             None,
             families,
             fonts.is_empty(),
+            has_embedded_inter,
         )
     }
 
@@ -136,8 +117,10 @@ impl TextSystem {
         shared_fonts: Option<std::sync::Arc<super::shared_fonts::SharedCollectionState>>,
         families: (&str, &str),
         is_default: bool,
+        has_embedded_inter: bool,
     ) -> Self {
         let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
+        let (family_features_epoch, family_features) = fonts::family_features::chosen_snapshot();
         let mut text = Self::finish_new_configured(
             collection,
             source_cache,
@@ -150,11 +133,17 @@ impl TextSystem {
             false,
             None,
             script_fallbacks,
+            family_features,
             None,
             None,
             None,
         );
+        text.has_embedded_inter = has_embedded_inter;
         text.script_fonts_epoch = script_fonts_epoch;
+        text.family_features_epoch = family_features_epoch;
+        text.lazy_pua_reg_epoch = fonts::lazy_pua::reg_epoch();
+        text.on_demand_reg_epoch = fonts::on_demand::reg_epoch();
+        text.on_demand_fallback_epoch = fonts::on_demand::fallback_epoch();
         text.follow_full_faces();
         text.load_installed(families.0);
         text.load_installed(families.1);
@@ -177,18 +166,26 @@ impl TextSystem {
         isolated: bool,
         system_fonts: Option<bool>,
         script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
+        family_features: fonts::family_features::FamilyFeatureMap,
         language: Option<parley::fontique::Language>,
         preferred_emoji: Option<String>,
         measurer: Option<Rc<dyn TextMeasurer>>,
     ) -> Self {
         // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let families = if is_default { ("Inter", "IBM Plex Mono") } else { families };
+        let families = if is_default {
+            fonts::web_fallback::web_default_families(cfg!(feature = "embedded-fonts"))
+        } else {
+            families
+        };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
+        let family_features_hash = fonts::family_features::family_features_map_hash(&family_features);
         TextSystem {
             script_fallbacks,
+            family_features,
+            family_features_hash,
             language,
             preferred_emoji,
             isolated,
@@ -214,7 +211,8 @@ impl TextSystem {
         let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         TextSystem {
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
-            layout_cx: LayoutContext::new(),
+            layout_cx: layout::shaper_gauge::TrackedLayoutCx::new(),
+            layout_cx_scratch: layout::cache::LayoutCxScratch::Normal,
             layouts: Default::default(),
             shapes: Default::default(),
             superseded: Default::default(),
@@ -223,7 +221,7 @@ impl TextSystem {
             last_paragraphs: None,
             last_diff: None,
             line_scan: None,
-            ascii: HashMap::default(),
+            ascii: FxHashMap::default(),
             tabular: Default::default(),
             runs: Default::default(),
             generation: 0,
@@ -235,6 +233,11 @@ impl TextSystem {
             language: None,
             language_epoch: 0,
             faces_taken: 0,
+            has_embedded_inter: false,
+            #[cfg(test)]
+            local_embedded_inter: None,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            platform_font_gen: platform_face::generation(),
             sans: String::new(),
             mono: String::new(),
             symbol_families: Vec::new(),
@@ -242,6 +245,11 @@ impl TextSystem {
             preferred_emoji: None,
             script_fallbacks: std::collections::BTreeMap::new(),
             script_fonts_epoch: 0,
+            family_features: std::collections::BTreeMap::new(),
+            family_features_hash: 0,
+            family_features_epoch: 0,
+            primary_family_features: Default::default(),
+            family_feature_blobs: Default::default(),
             math: None,
             mono_scripts: None,
             system_mono: None,
@@ -253,6 +261,7 @@ impl TextSystem {
             system_faces: Default::default(),
             family_aliases: Default::default(),
             family_stacks: Default::default(),
+            feature_cache: Default::default(),
             installed: Default::default(),
             installed_lists: Default::default(),
             #[cfg(test)]
@@ -291,6 +300,7 @@ impl TextSystem {
             glyph_cache: Default::default(),
             glide: [0.0; 2],
             emit: outline::Emit::Atlas,
+            outline_gliding: true,
             glyph_effect: None,
             paths: Default::default(),
             masks: Default::default(),
@@ -298,6 +308,12 @@ impl TextSystem {
             outline_coords: Default::default(),
             instance_id: next_instance_id(),
             isolated: false,
+            local_lazy_pua: None,
+            lazy_pua_reg_epoch: 0,
+            #[cfg(test)]
+            local_on_demand: None,
+            on_demand_reg_epoch: 0,
+            on_demand_fallback_epoch: 0,
             system_fonts: None,
             measurer: None,
         }
@@ -311,10 +327,21 @@ impl TextSystem {
         }
         let font = self.primary_font(family, weight, italic);
         let trak = font.and_then(|f| font_trak(&mut self.traks, &f.blob, f.index));
-        if self.primary_traks.len() >= 256 && !self.primary_traks.contains_key(&key) {
-            self.primary_traks.clear();
+        let at_cap = self.primary_traks.len() >= 256;
+        match self.primary_traks.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => {
+                *occ.into_mut() = trak.clone();
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if !at_cap {
+                    vac.insert(trak.clone());
+                } else {
+                    drop(vac);
+                    self.primary_traks.clear();
+                    self.primary_traks.insert(key, trak.clone());
+                }
+            }
         }
-        self.primary_traks.insert(key, trak.clone());
         trak
     }
 
@@ -330,10 +357,21 @@ impl TextSystem {
             .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index).ok().map(|r| hidden_axes(&r, weight)))
             .unwrap_or_default()
             .into();
-        if self.primary_axes.len() >= 256 && !self.primary_axes.contains_key(&key) {
-            self.primary_axes.clear();
+        let at_cap = self.primary_axes.len() >= 256;
+        match self.primary_axes.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => {
+                *occ.into_mut() = axes.clone();
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if !at_cap {
+                    vac.insert(axes.clone());
+                } else {
+                    drop(vac);
+                    self.primary_axes.clear();
+                    self.primary_axes.insert(key, axes.clone());
+                }
+            }
         }
-        self.primary_axes.insert(key, axes.clone());
         axes
     }
 
@@ -348,7 +386,7 @@ impl TextSystem {
     }
 
     /// The font text in `family` at `weight` shapes with first.
-    fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<parley::fontique::QueryFont> {
+    pub(crate) fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<parley::fontique::QueryFont> {
         if self.needs_system_mono(family, false) {
             self.system_mono();
         }
@@ -376,7 +414,13 @@ impl TextSystem {
         query.set_families(resolved.iter().map(|name| parley::fontique::QueryFamily::Named(name)));
         let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
         query.set_attributes(parley::fontique::Attributes::new(parley::fontique::FontWidth::NORMAL, style, FontWeight::new(weight)));
-        query.first_available_font()
+        let first = query.first_available_font();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if first.is_none() {
+            query.set_families(platform_face::FAMILY.iter().copied().map(parley::fontique::QueryFamily::Named));
+            return query.first_available_font();
+        }
+        first
     }
 
     /// Loads the installed families CSS family list `list` names that aren't registered, by

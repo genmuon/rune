@@ -15,9 +15,9 @@ fn mips_filter_linear_premultiplied_pixels_including_odd_edges() {
     assert_eq!(d.mips[1].pixels[1], 0); // no transparent-green fringe
     assert!((d.mips[1].pixels[0] as i32 - 213).abs() <= 1);
     let gray = mip_chain(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
-    assert_eq!(gray.mips[1].pixels, [188, 188, 188, 255]);
+    assert_eq!(gray.mips[1].pixels.as_ref(), [188, 188, 188, 255]);
     let tail = mip_chain(3, 1, &[255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-    assert_eq!(tail.mips[1].pixels, [0, 0, 0, 0], "alpha rounded to zero cannot emit light");
+    assert_eq!(tail.mips[1].pixels.as_ref(), [0, 0, 0, 0], "alpha rounded to zero cannot emit light");
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn cache_deduplicates_and_wakes_after_async_completion() {
     assert!(Arc::ptr_eq(first.state(), second.state()));
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(first.size(), Some([65, 64]));
-    assert_eq!(first.decoded().unwrap().unwrap().mips[0].pixels, [20, 40, 60, 255].repeat(65 * 64));
+    assert_eq!(first.decoded().unwrap().unwrap().mips[0].pixels.as_ref(), [20, 40, 60, 255].repeat(65 * 64));
     let invalid = cache.load(vec![0, 1, 2]);
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert!(invalid.error().is_some());
@@ -313,7 +313,7 @@ fn rgba_into_builds_mips_off_thread_and_atlas_selects_downscaled_level() {
     for y in 0..64usize {
         for x in 0..64usize {
             let i = (placed.rect[1] as usize + y) * stride + (placed.rect[0] as usize + x) * 4;
-            assert_eq!(&page.data[i..i + 4], &[188, 188, 188, 255], "downscaled checkerboard mip is uniform linear-light grey");
+            assert_eq!(&page.data()[i..i + 4], &[188, 188, 188, 255], "downscaled checkerboard mip is uniform linear-light grey");
         }
     }
 
@@ -403,7 +403,7 @@ fn rgba_into_is_latest_wins_against_set_replace_and_newer_rgba_into() {
     let placed = atlas.place(&px2, [16.0, 16.0]).unwrap();
     let page = &atlas.pages[placed.page];
     let i = (placed.rect[1] as usize * page.width as usize + placed.rect[0] as usize) * 4;
-    assert_eq!(&page.data[i..i + 4], &[0, 0, 255, 255]);
+    assert_eq!(&page.data()[i..i + 4], &[0, 0, 255, 255]);
 
     // 3. Dropping the target Pixels before its queued rgba_into finishes wakes nothing and skips cleanly.
     let dropped = Pixels::new();
@@ -609,7 +609,7 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     assert_eq!(thumb.intrinsic_size(), Some([64.0, 32.0]));
 
     let mip_bytes = |img: &Image| -> usize {
-        img.decoded().unwrap().unwrap().mips.iter().map(|m| m.pixels.len()).sum()
+        img.decoded().unwrap().unwrap().mips.materialized_bytes()
     };
     let thumb_bytes = mip_bytes(&thumb);
     let full_bytes = mip_bytes(&full);

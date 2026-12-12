@@ -6,10 +6,9 @@
 
 use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
@@ -18,22 +17,27 @@ use rustc_hash::FxHashMap;
 use super::composite::CompositeShifts;
 use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use super::feedback::PresenterFeedback;
-use super::frame::PresenterConfig;
-use super::geom::PresentRect;
+use super::geom::{PopulatedRange, PresentRect};
 use super::inline::InlinePresenter;
+use super::pose::{PoseFastPathState, PoseTelemetry};
 use super::registry::TargetRegistry;
 #[cfg(not(target_arch = "wasm32"))]
-use super::threaded::{ThreadedPacing, ThreadedPresenter};
+use super::threaded::ThreadedPresenter;
 use super::types::{
-    CompositingMode, DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits,
-    ResourceFence, RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration,
-    TargetGeneration, TargetId, sanitize_scale,
+    DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits, ResourceFence,
+    RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration, TargetGeneration, TargetId,
+    sanitize_scale,
 };
 use rune_core::time::Instant;
 
 mod base_sync;
 mod commit;
+mod executor;
 mod host_hit;
+mod pool;
+#[cfg(test)]
+mod pool_tests;
+mod pose;
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
 const MAX_PENDING_HOST_FRAMES: usize = 64;
@@ -72,6 +76,7 @@ pub struct FallbackPose {
     pub opacity: f32,
     pub scroll_delta: Vec2,
     pub force_isolated: bool,
+    pub has_active_motion: bool,
 }
 
 /// Snapshot of the last committed per-layer properties used to emit minimal incremental patches
@@ -114,16 +119,20 @@ pub struct OpenRetainedCapture {
     pub base_bounds: PresentRect,
     pub base_clip: PresentRect,
     pub outer_clip_px: [f32; 4],
-    /// Expanded device-pixel cull bounds used while capturing descendants so scrolled-off rows
-    /// inside `PopulatedRange` and off-screen drawers paint into `Arc<[Instance]>`.
+    /// Expanded device-pixel cull bounds used while capturing descendants.
     pub cull_rect_px: [f32; 4],
     pub dpi_scale: f32,
+    pub baked_scroll_offset: Vec2,
+    pub proven_interval: PopulatedRange,
+    pub scroll_axes_mask: u8,
+    pub culled_any: bool,
+    pub fixed_viewport_box: bool,
+    pub children_active: bool,
+    pub cycles_active: bool,
+    pub budget_exceeded: bool,
     pub early_traits: LayerTraits,
-    /// When `Some`, early static detection already routed this subtree to standard paint; closing
-    /// applies the layer's live fallback translation, scroll offset, and isolated opacity.
+    pub has_pose_blocking_descendants: bool,
     pub early_fallback: Option<FallbackReason>,
-    /// True when this node duplicated an already-seen `RetainedLayerId` in the same frame so
-    /// committing it will NOT remove the first node's live retained entry.
     pub duplicate_id: bool,
 }
 
@@ -191,23 +200,35 @@ pub struct PresentBridge {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     last_surface_swap_gen: Option<u64>,
     last_composited_frame_id: Option<FrameId>,
-    /// Last `FrameId` whose predicted scanout deadline was stamped by the host (stamp once per
-    /// `FrameId` so re-presenting an unchanged settled frame does not push its deadline forward).
+    /// Last `FrameId` whose predicted scanout deadline was stamped by the host.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     last_target_stamped_frame_id: Option<FrameId>,
     built_this_frame: bool,
     has_base_stream: bool,
     /// Open capture stack slot (at most one: nested retained layers fall back cleanly).
     pub open_capture: Option<OpenRetainedCapture>,
+    /// Retained layer ids whose fallback slice replay was rejected this frame and must paint fresh
+    /// with their live pose baked through `RigidGlide` on the same-frame retry pass.
+    pub fallback_fresh_ids: Vec<(RetainedLayerId, FallbackReason)>,
+    /// Set when a late retained fallback rejects stale slice replay and requests a same-frame retry.
+    pub retry_fallback_build: bool,
+    /// Active fallback capture whose live pose was baked directly into `build()` (`(node_index,
+    /// gliding, scroll_delta, scroll_moving)`).
+    pub open_fallback_baked: Option<(usize, bool, Vec2, bool)>,
     /// Per-build scratch of captured eligible + fallback layers.
     pub frame_captures: Vec<CapturedLayer>,
-    /// `inst_start` positions drained during the current `build()`, preventing enclosing ancestor
-    /// opacity layers from folding empty before retained slices are spliced back in.
+    /// `inst_start` positions drained during the current `build()`.
     pub drained_z_slots: Vec<usize>,
+    /// Non-retained `(node_id, inst_start, inst_end, opened_layer)` spans recorded during
+    /// `build()` when `PaintKeep::recording` is off so chrome certification always proves exact
+    /// emitted suffix slots.
+    pub chrome_paint_spans: Vec<(NodeId, u32, u32, bool)>,
     /// Retained content entries backing the currently live eligible layers.
     pub contents: Vec<RetainedLayerContent>,
-    /// Cached prior `Arc<[Instance]>` by layer id for zero-copy reuse on unchanged content.
+    /// Cached prior `Arc<Vec<Instance>>` by layer id for fallback pose & remount reuse.
     prev_contents: FxHashMap<RetainedLayerId, RetainedLayerContent>,
+    /// Bounded pool of retired capture buffers reused across steady-state retained commits.
+    capture_pool: pool::CaptureBufferPool,
     /// Preserved live poses for layers currently rendered on the multi-frame fallback path.
     last_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose>,
     /// Monotonic generation counters per retained layer id (survives remove + re-insert).
@@ -248,6 +269,25 @@ pub struct PresentBridge {
     local_feedback: VecDeque<PresenterFeedback>,
     /// Cached bitmask of glyph atlas pages referenced across all live retained layers.
     glyph_pages: u32,
+    /// Explicit GPU pose-only fast-path state machine (`Full -> Armed -> PosePending -> Armed`).
+    pose_state: PoseFastPathState,
+    /// Admission and exact rejection-reason telemetry for GPU pose-only scrolling.
+    pose_telemetry: PoseTelemetry,
+    /// Set when a pose-eligible wheel delta arrived since the last frame.
+    pending_pose_wheel: bool,
+    /// Set lazily when a wheel/trackpad gesture targets an unarmed pose-eligible retained viewport.
+    lazy_pose_arm: pose::LazyPoseArmRequest,
+    /// Monotonic revision bumped whenever `base_instances` is saved on a normal commit.
+    base_stream_rev: u64,
+    /// Last `base_stream_rev` for which host arming was already attempted (prevents re-arming on
+    /// repeated non-pose frames that did not rebuild the retained scene).
+    last_arm_attempted_rev: u64,
+    /// Set when at least one pose-only frame ran in the current gesture burst so gesture end
+    /// triggers a trailing hover refresh.
+    pose_burst_needs_hover_refresh: bool,
+    chrome_pose_dirty: bool,
+    /// Last `(root_node, logical_scroll_y_bits)` applied to runtime scroll chrome + base stream.
+    last_applied_chrome: Option<(NodeId, u32)>,
     /// Whether this bridge has been manually driven outside `El::retained_layer`.
     manual_active: bool,
     /// Shared host waker slot read by `ThreadedPresenter`'s observer so attaching the host waker
@@ -319,10 +359,15 @@ impl PresentBridge {
             built_this_frame: false,
             has_base_stream: false,
             open_capture: None,
+            fallback_fresh_ids: Vec::new(),
+            retry_fallback_build: false,
+            open_fallback_baked: None,
             frame_captures: Vec::new(),
             drained_z_slots: Vec::new(),
+            chrome_paint_spans: Vec::new(),
             contents: Vec::new(),
             prev_contents: FxHashMap::default(),
+            capture_pool: pool::CaptureBufferPool::default(),
             last_fallback_poses: FxHashMap::default(),
             layer_gens: FxHashMap::default(),
             target_gens: FxHashMap::default(),
@@ -341,6 +386,15 @@ impl PresentBridge {
             pending_present: VecDeque::new(),
             local_feedback: VecDeque::new(),
             glyph_pages: 0,
+            pose_state: PoseFastPathState::Full,
+            pose_telemetry: PoseTelemetry::default(),
+            pending_pose_wheel: false,
+            lazy_pose_arm: pose::LazyPoseArmRequest::Idle,
+            base_stream_rev: 0,
+            last_arm_attempted_rev: 0,
+            pose_burst_needs_hover_refresh: false,
+            chrome_pose_dirty: false,
+            last_applied_chrome: None,
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
             host_waker,
@@ -352,54 +406,6 @@ impl PresentBridge {
         }
     }
 
-    fn build_config(refresh_hz: f64, virtual_clock: bool) -> PresenterConfig {
-        let cfg = PresenterConfig::default().with_refresh_hz(refresh_hz);
-        if virtual_clock {
-            cfg.with_present_lead_s(0.0)
-        } else {
-            cfg
-        }
-    }
-
-    fn spawn_executor(
-        cfg: PresenterConfig,
-        viewport: PresentRect,
-        dpi_scale: f32,
-        prefer_threaded: bool,
-        epoch: Instant,
-        #[cfg(not(target_arch = "wasm32"))] host_waker: Arc<Mutex<Option<rune_core::Waker>>>,
-        #[cfg(not(target_arch = "wasm32"))] wake_pending: Arc<AtomicBool>,
-    ) -> Executor {
-        #[cfg(not(target_arch = "wasm32"))]
-        if prefer_threaded {
-            let observer: super::threaded::FrameObserver = Box::new(move |_frame| {
-                if wake_pending.load(Ordering::Acquire) {
-                    return;
-                }
-                let cb = host_waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Some(w) = cb
-                    && !wake_pending.swap(true, Ordering::AcqRel)
-                {
-                    w();
-                }
-            });
-            if let Ok(threaded) = ThreadedPresenter::spawn_with(
-                cfg,
-                viewport,
-                dpi_scale,
-                ThreadedPacing::DisplayClock { epoch },
-                Some(observer),
-            ) {
-                return Executor::Threaded(threaded);
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (prefer_threaded, epoch);
-        Executor::Inline(Box::new(InlinePresenter::with_cpu_timing(
-            cfg, viewport, dpi_scale,
-        )))
-    }
-
     /// Monotonic epoch used to convert host [`Instant`]s to presenter seconds.
     #[doc(hidden)]
     #[inline]
@@ -407,55 +413,16 @@ impl PresentBridge {
         self.epoch
     }
 
-    /// Number of times a native `ThreadedPresenter` worker thread was spawned (tests only).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Current committed scene generation for this bridge.
     #[inline]
-    pub fn threaded_spawn_count(&self) -> u64 {
-        self.threaded_spawn_count
-    }
-
-    /// Forces the native worker channel closed to test dead-worker inline recovery (tests only).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn shutdown_worker_for_test(&mut self) {
-        if let Executor::Threaded(t) = &mut self.executor {
-            t.shutdown();
-        }
+    pub fn scene_gen(&self) -> SceneGeneration {
+        self.scene_gen
     }
 
     /// Converts a monotonic host [`Instant`] to seconds since [`Self::epoch`].
     #[inline]
     pub fn secs_for_instant(&self, at: Instant) -> f64 {
         at.saturating_duration_since(self.epoch).as_secs_f64()
-    }
-
-    /// Returns `true` when backed by the native dedicated-thread `ThreadedPresenter`.
-    #[inline]
-    pub fn is_threaded(&self) -> bool {
-        match &self.executor {
-            Executor::Inline(_) => false,
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(_) => true,
-        }
-    }
-
-    /// Background presenter thread wakeup count (`0` for `InlinePresenter`).
-    #[inline]
-    pub fn worker_wakeups(&self) -> u64 {
-        match &self.executor {
-            Executor::Inline(_) => 0,
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.worker_wakeups(),
-        }
-    }
-
-    /// Number of currently pinned resource lifetime fences inside the executor.
-    #[inline]
-    pub(super) fn active_fence_count(&self) -> usize {
-        match &self.executor {
-            Executor::Inline(p) => p.active_fence_count(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.active_fence_count(),
-        }
     }
 
     /// Returns `true` while any eligible retained layer is live (or manually driven).
@@ -487,45 +454,6 @@ impl PresentBridge {
             CapturedLayer::Eligible { spec, .. } => spec.id == id,
             CapturedLayer::Fallback { id: fid, .. } => *fid == id,
         })
-    }
-
-    /// Computes the live pose to preserve when `spec.id` falls back to standard paint.
-    pub fn fallback_pose_for(&self, spec: &RetainedLayerSpec) -> FallbackPose {
-        let base_scroll = self
-            .contents
-            .iter()
-            .find(|c| c.layer_id == spec.id)
-            .or_else(|| self.prev_contents.get(&spec.id))
-            .map(|c| c.base_scroll_offset)
-            .unwrap_or_else(|| spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset));
-        if let Some(frame) = self.latest_frame()
-            && let Some(sample) = frame.layer(spec.id)
-        {
-            return FallbackPose {
-                translation: sample.snapped_translation,
-                opacity: sample.opacity,
-                scroll_delta: Vec2::new(
-                    sample.snapped_scroll_offset.x - base_scroll.x,
-                    sample.snapped_scroll_offset.y - base_scroll.y,
-                ),
-                force_isolated: spec.force_isolated
-                    || matches!(sample.compositing, CompositingMode::IsolatedGroup { .. }),
-            };
-        }
-        if let Some(prev) = self.last_fallback_poses.get(&spec.id).copied() {
-            return FallbackPose {
-                translation: spec.translation,
-                opacity: spec.opacity,
-                scroll_delta: prev.scroll_delta,
-                force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
-            };
-        }
-        FallbackPose {
-            translation: spec.translation,
-            opacity: spec.opacity,
-            scroll_delta: Vec2::ZERO,
-            force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
-        }
     }
 
     /// Returns `true` when any host drawable submission is still awaiting scanout confirmation.
@@ -567,14 +495,11 @@ impl PresentBridge {
         self.drained_z_slots.iter().any(|&slot| slot > layer_start)
     }
 
-    /// Returns `true` when the presenter still has active spring motion or unclamped scroll momentum.
+    /// Returns `true` when `begin_paint` will swap a saved pre-composite base stream back into
+    /// `RuntimeCore::instances`.
     #[inline]
-    pub fn is_animating(&self) -> bool {
-        match &self.executor {
-            Executor::Inline(p) => !p.is_idle(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => !t.is_idle() || self.has_uncomposited_frame(),
-        }
+    pub fn has_base_stream(&self) -> bool {
+        self.has_base_stream
     }
 
     /// Returns `true` when the presenter has published a newer `PresentedFrame` than the one last
@@ -588,85 +513,6 @@ impl PresentBridge {
                 .is_some_and(|f| Some(f.frame_id) != self.last_composited_frame_id)
     }
 
-    /// Next required host wake deadline, or `None` when settled (zero idle wakeups).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn next_wake_deadline(&self) -> Option<Instant> {
-        match &self.executor {
-            Executor::Inline(p) => {
-                let due_s = p.next_wake_time()?;
-                if !due_s.is_finite() || due_s < 0.0 {
-                    return Some(self.epoch);
-                }
-                self.epoch.checked_add(Duration::from_secs_f64(due_s))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(_) => None,
-        }
-    }
-
-    /// Installs the native window host's waker in place inside the shared `Mutex` slot without
-    /// destroying or respawning an already-running `ThreadedPresenter`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn attach_host_waker(&mut self, waker: &rune_core::Waker) {
-        let mut slot = self.host_waker.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            *slot = Some(Arc::clone(waker));
-            self.wake_pending.store(false, Ordering::Release);
-        }
-    }
-
-    /// Updates observed display refresh rate (`hz`) for future snapshots/rebuilds.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn set_refresh_hz(&mut self, hz: f64) {
-        if hz.is_finite() && hz > 0.0 && (hz - self.refresh_hz).abs() > 0.5 {
-            self.refresh_hz = hz.clamp(1.0, 1000.0);
-        }
-    }
-
-    /// Checks whether the native swap-chain configure generation changed and invalidates the
-    /// presenter surface generation when it did.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn sync_surface_swap_gen(&mut self, swap_gen: u64) {
-        if let Some(prev) = self.last_surface_swap_gen
-            && prev != swap_gen
-        {
-            self.notify_surface_changed();
-        }
-        self.last_surface_swap_gen = Some(swap_gen);
-    }
-
-    /// Invalidates the current presentation surface and requests a fresh authoritative snapshot.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn notify_surface_changed(&mut self) {
-        self.surface_gen = self.surface_gen.next();
-        self.needs_snapshot = true;
-        self.pending_present.clear();
-        self.last_target_stamped_frame_id = None;
-        match &mut self.executor {
-            Executor::Inline(p) => p.notify_surface_changed(self.surface_gen),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => {
-                t.notify_surface_changed(self.surface_gen).ok();
-            }
-        }
-    }
-
-    /// Invalidates the graphics device on GPU loss and requests a fresh authoritative snapshot.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn notify_device_lost(&mut self) {
-        self.device_gen = self.device_gen.next();
-        self.needs_snapshot = true;
-        self.pending_present.clear();
-        self.last_target_stamped_frame_id = None;
-        match &mut self.executor {
-            Executor::Inline(p) => p.notify_device_lost(self.device_gen),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => {
-                t.notify_device_lost(self.device_gen).ok();
-            }
-        }
-    }
-
     /// Restores the non-retained base instance, mark, and overlay-hit streams before
     /// `PaintKeep::keep_swap()` so sibling non-retained subtrees keep exact byte-identical ranges.
     pub fn begin_paint(
@@ -676,9 +522,16 @@ impl PresentBridge {
         overlay_hits: &mut Vec<[f32; 4]>,
     ) {
         self.open_capture = None;
+        self.fallback_fresh_ids.clear();
+        self.retry_fallback_build = false;
+        self.open_fallback_baked = None;
         self.frame_captures.clear();
         self.drained_z_slots.clear();
+        self.chrome_paint_spans.clear();
+        self.chrome_pose_dirty = false;
+        self.last_applied_chrome = None;
         self.built_this_frame = false;
+        self.reset_pose_to_full_quiet();
         if self.has_base_stream {
             core::mem::swap(instances, &mut self.base_instances);
             if let Some(base_marks) = self.base_marks.as_mut() {
@@ -687,6 +540,20 @@ impl PresentBridge {
             core::mem::swap(overlay_hits, &mut self.base_overlay_hits);
             self.has_base_stream = false;
         }
+    }
+
+    /// Clears per-pass capture scratch before a same-frame fresh fallback paint retry while
+    /// preserving `fallback_fresh_ids`.
+    #[inline]
+    pub fn reset_retry_pass(&mut self) {
+        self.open_capture = None;
+        self.open_fallback_baked = None;
+        self.frame_captures.clear();
+        self.drained_z_slots.clear();
+        self.chrome_paint_spans.clear();
+        self.chrome_pose_dirty = false;
+        self.last_applied_chrome = None;
+        self.retry_fallback_build = false;
     }
 
     /// Clears `built_this_frame` and returns whether `build()` already ran and composited this turn.
@@ -708,90 +575,9 @@ impl PresentBridge {
         self.shifts.clear();
         self.spliced_captures.clear();
         self.last_composited_frame_id = None;
-    }
-
-    /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<[Instance]>` reuse.
-    #[inline]
-    pub fn prev_content(&self, id: RetainedLayerId) -> Option<&RetainedLayerContent> {
-        self.prev_contents.get(&id)
-    }
-
-    /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
-    #[inline]
-    pub fn alloc_content_key(&mut self) -> LayerContentKey {
-        let key = self.next_content_key;
-        self.next_content_key = key.next();
-        key
-    }
-
-    /// Ensures `id` has a live generation counter; returns it without bumping while live.
-    pub fn target_generation_for(&mut self, id: TargetId) -> TargetGeneration {
-        let floor = self.target_gen_floor;
-        *self.target_gens.entry(id).or_insert(floor)
-    }
-
-    pub(super) fn bump_target_generation(&mut self, id: TargetId) {
-        let floor = self.target_gen_floor;
-        let entry = self.target_gens.entry(id).or_insert(floor);
-        *entry = entry.next();
-        if entry.0 == 0 {
-            *entry = TargetGeneration(1);
-        }
-    }
-
-    pub(super) fn layer_generation_for(
-        &mut self,
-        id: RetainedLayerId,
-        bump: bool,
-    ) -> TargetGeneration {
-        let floor = self.layer_gen_floor;
-        let entry = self.layer_gens.entry(id).or_insert(floor);
-        if bump {
-            *entry = entry.next();
-            if entry.0 == 0 {
-                *entry = TargetGeneration(1);
-            }
-        }
-        *entry
-    }
-
-    /// Switches executor cleanly between `Inline` and native `Threaded` when `prefer_threaded`
-    /// changes across committed layers.
-    pub(super) fn ensure_executor_mode(&mut self, want_threaded: bool) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if want_threaded != self.is_threaded() {
-            self.rebuild_executor(want_threaded);
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = want_threaded;
-    }
-
-    /// Degrades a dead/disconnected `ThreadedPresenter` worker back onto a fresh `InlinePresenter`
-    /// so drained retained layer instances never render blank.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn fallback_to_inline_executor(&mut self) {
-        self.rebuild_executor(false);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn rebuild_executor(&mut self, prefer_threaded: bool) {
-        self.shutdown_executor_only();
-        let cfg = Self::build_config(self.refresh_hz, self.virtual_clock);
-        self.executor = Self::spawn_executor(
-            cfg,
-            self.viewport,
-            self.dpi_scale,
-            prefer_threaded,
-            self.epoch,
-            Arc::clone(&self.host_waker),
-            Arc::clone(&self.wake_pending),
-        );
-        if matches!(self.executor, Executor::Threaded(_)) {
-            self.threaded_spawn_count = self.threaded_spawn_count.saturating_add(1);
-        }
-        self.needs_snapshot = true;
-        self.last_composited_frame_id = None;
-        self.last_target_stamped_frame_id = None;
-        self.pending_present.clear();
+        self.lazy_pose_arm = pose::LazyPoseArmRequest::Idle;
+        self.chrome_pose_dirty = false;
+        self.last_applied_chrome = None;
+        self.reset_pose_to_full_quiet();
     }
 }

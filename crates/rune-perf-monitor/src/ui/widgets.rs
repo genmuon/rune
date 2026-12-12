@@ -1,22 +1,33 @@
-//! Shared whisper-ghost controls, recessed chart trays, status LEDs, and pure-vector [`Shape`]
-//! icons for [`super::PerfPanel`] (requires no SVG/resvg feature).
+//! Shared whisper-ghost controls, recessed chart trays, pixel-locked docks, and pure-vector
+//! [`Shape`] icons for [`super::PerfPanel`] (requires no SVG/resvg feature).
 
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 use std::rc::Rc;
 
-use rune::{Color, Direction, El, LineCap, LiveRegion, Shape, Tx, col, el, row, text};
+mod icons;
 
-use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, build_shape};
+use icons::{
+    bolt_shape, chevron_shape, close_shape, copy_shape, dock_bottom_shape, dock_right_shape,
+    download_shape, pause_shape, play_shape, reset_shape,
+};
+use rune::{Color, Direction, El, Shape, Side, Tx, col, el, row, text};
+
+use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, build_shape_with_budget};
 use crate::ui::dock::PerfLayout;
+use crate::ui::layout_tape::{
+    BOTTOM_CTL_ICON, BOTTOM_CTL_RIGHT, BOTTOM_CTL_SIZE, RIGHT_CTL_ICON, RIGHT_CTL_RIGHT,
+    RIGHT_CTL_SIZE, RIGHT_CTL_TOP,
+};
 use crate::ui::observer::PerfObserverHandle;
-use crate::ui::snapshot::{PanelSnapshot, VerdictKind};
-use crate::ui::theme::{self, PerfTheme};
+use crate::ui::pace::DisplayPace;
+use crate::ui::snapshot::PanelSnapshot;
+use crate::ui::state::ActionSink;
+use crate::ui::theme::{PerfTheme, typo};
 use crate::ui::{PerfAction, PerfAttribution, PerfByteGauge, PerfSpanEntry};
-use crate::{Activity, Capture, Control};
-
-type ActionCallback<S> = Rc<dyn Fn(&mut S, PerfAction, &mut Tx)>;
+use crate::{Capture, Control};
 
 pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub title: &'a str,
@@ -27,14 +38,21 @@ pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub budget_ms: f32,
     pub live_bars: bool,
     pub stage_mode: StageMode,
+    pub renderer_kind: rune::RendererKind,
+    pub pace: DisplayPace,
     pub attribution: PerfAttribution<'a>,
+    pub resolved_spans: &'a [PerfSpanEntry<'a>],
+    pub host_spans_top_system: Option<(&'static str, u32)>,
+    pub has_host_span_table: bool,
     pub export_enabled: bool,
     pub export_busy: bool,
     pub viewport: [f32; 2],
     pub avail_height: Option<f32>,
+    pub saved_layout: PerfLayout,
     pub forced_compact: bool,
     pub close_shortcut_hint: Option<&'a str>,
-    pub on_action: ActionCallback<S>,
+    pub on_action: ActionSink,
+    pub _state: PhantomData<fn(&mut S)>,
 }
 
 pub(crate) fn chart_el<S: 'static>(
@@ -60,12 +78,14 @@ pub(crate) fn chart_el<S: 'static>(
             })
     } else {
         let snap = Rc::clone(&ctx.snapshot);
-        base.shape_with(move |size, scale| build_shape(kind, &snap, &theme, size, scale, &opts))
+        let budget_ms = ctx.budget_ms;
+        base.shape_with(move |size, scale| {
+            build_shape_with_budget(kind, &snap, Some(budget_ms), &theme, size, scale, &opts)
+        })
     }
 }
 
 pub(crate) fn chart_tray(key: &str, theme: &PerfTheme, radius: f32, pad: f32, child: El) -> El {
-    let inner_r = (radius - pad).max(1.0);
     col()
         .key(key)
         .fill(theme.surface_1)
@@ -73,7 +93,6 @@ pub(crate) fn chart_tray(key: &str, theme: &PerfTheme, radius: f32, pad: f32, ch
         .radius(radius)
         .px(pad)
         .py(pad)
-        .clip_rounded(radius)
         .child(
             col()
                 .w_full()
@@ -81,35 +100,8 @@ pub(crate) fn chart_tray(key: &str, theme: &PerfTheme, radius: f32, pad: f32, ch
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
-                .radius(inner_r)
-                .clip_rounded(inner_r)
                 .child(child),
         )
-}
-
-pub(crate) fn led_dot(
-    key: &str,
-    theme: &PerfTheme,
-    verdict: VerdictKind,
-    activity: Activity,
-) -> El {
-    let (fill, status_lbl) = if verdict == VerdictKind::Breach {
-        (theme.vermilion, "Budget breach")
-    } else if matches!(activity, Activity::PhantomWake { .. }) {
-        (theme.amber, "Phantom wake detected")
-    } else if verdict == VerdictKind::Warming {
-        (theme.led_neutral, "Warming up")
-    } else {
-        (theme.led_neutral, "Within budget")
-    };
-    el().key(key)
-        .role("status")
-        .live_region(LiveRegion::Off)
-        .label_static(status_lbl)
-        .size(5.0, 5.0)
-        .radius(2.5)
-        .fill(fill)
-        .shrink_by(0.0)
 }
 
 #[inline]
@@ -117,14 +109,17 @@ pub(crate) fn f32_canon_bits(v: f32) -> u32 {
     (if v == 0.0 { 0.0 } else { v }).to_bits()
 }
 
+#[inline]
+pub(crate) fn f64_canon_bits(v: f64) -> u64 {
+    (if v == 0.0 { 0.0 } else { v }).to_bits()
+}
+
 pub(crate) fn hash_spans(spans: &[PerfSpanEntry<'_>]) -> u64 {
     let mut h = DefaultHasher::new();
     spans.len().hash(&mut h);
     for sp in spans {
-        sp.name.hash(&mut h);
-        sp.stage.hash(&mut h);
-        sp.duration_us.hash(&mut h);
-        sp.share_pct.map(f32_canon_bits).hash(&mut h);
+        let share = sp.share_pct.map(f32_canon_bits);
+        (&sp.name, &sp.stage, &sp.duration_us, share).hash(&mut h);
     }
     h.finish()
 }
@@ -133,9 +128,7 @@ pub(crate) fn hash_gauges(gauges: &[PerfByteGauge<'_>]) -> u64 {
     let mut h = DefaultHasher::new();
     gauges.len().hash(&mut h);
     for g in gauges {
-        g.name.hash(&mut h);
-        g.bytes.hash(&mut h);
-        g.detail.hash(&mut h);
+        (&g.name, &g.bytes, &g.detail).hash(&mut h);
     }
     h.finish()
 }
@@ -165,6 +158,14 @@ pub(crate) fn v_rule(key: &str, theme: &PerfTheme) -> El {
         .shrink_by(0.0)
 }
 
+pub(crate) fn v_rule_h(key: &str, h: f32, theme: &PerfTheme) -> El {
+    el().key(key)
+        .w(0.5)
+        .h(h)
+        .fill(theme.border_weak)
+        .shrink_by(0.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ghost_button<S: 'static>(
     key: &str,
@@ -177,42 +178,39 @@ pub(crate) fn ghost_button<S: 'static>(
     action: PerfAction,
 ) -> El {
     let theme = &ctx.theme;
-    let cb = Rc::clone(&ctx.on_action);
+    let sink = ctx.on_action.clone();
     let active = toggle == Some(true);
     let fg = if active {
         active_color.unwrap_or(theme.text_chrome)
     } else {
-        theme.text_muted
+        theme.text_faint
     };
     let mut btn = row()
         .key(key)
         .role("button")
         .label_static(a11y_label)
-        .help(help);
+        .help(help)
+        .help_delay(0.0)
+        .help_side(Side::Top);
     if let Some(checked) = toggle {
         btn = btn.checked(checked);
     }
     btn.focusable(true)
         .press_on_return()
         .focus_ring(1.5, 1.0, theme.focus_ring)
-        .h(18.0)
-        .px(4.0)
-        .radius(3.0)
+        .h(19.0)
+        .px(5.0)
+        .radius(4.0)
         .items_center()
         .hover(theme.surface_hover)
         .press(theme.surface_press)
         .hover_motion(rune::tok::motion::INSTANT, rune::tok::motion::INSTANT_EXIT)
         .shrink_by(0.0)
-        .on_press(move |s: &mut S, tx: &mut Tx| cb(s, action, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| sink.dispatch(s, action, tx))
         .child(
             text(label)
-                .font(if active {
-                    theme::typo::META_MED
-                } else {
-                    theme::typo::META
-                })
+                .font(if active { typo::MICRO_MED } else { typo::MICRO })
                 .color(fg)
-                .opacity(if active { 0.98 } else { 0.82 })
                 .nowrap()
                 .dir(Direction::Ltr),
         )
@@ -236,6 +234,8 @@ fn icon_button<S: 'static>(
         .role("button")
         .label_static(a11y_label)
         .help(help)
+        .help_delay(0.0)
+        .help_side(Side::Top)
         .size(size, size)
         .radius(radius)
         .center()
@@ -246,77 +246,27 @@ fn icon_button<S: 'static>(
     if disabled {
         btn = btn.opacity(0.4);
     } else {
-        let cb = Rc::clone(&ctx.on_action);
+        let sink = ctx.on_action.clone();
         btn = btn
             .press_on_return()
             .hover(theme.surface_hover)
             .press(theme.surface_press)
             .hover_motion(rune::tok::motion::INSTANT, rune::tok::motion::INSTANT_EXIT)
-            .on_press(move |s: &mut S, tx: &mut Tx| cb(s, action, tx));
+            .on_press(move |s: &mut S, tx: &mut Tx| sink.dispatch(s, action, tx));
     }
     btn.child(glyph)
 }
 
-/// Pure-vector symmetric upward chevron drawn via [`Shape`] so the UI compiles and renders
-/// cleanly without SVG/resvg. Rotating by `±FRAC_PI_2` with [`El::mirror_in_rtl`] gives crisp
-/// left/right chevrons that automatically mirror under `Flow::Rtl`.
-fn chevron_shape(size: f32, color: Color) -> Shape {
-    // 7×3 span inside a 16×16 box (~99° obtuse angle, centered at (8, 8)).
-    let s = size / 16.0;
-    let pts = vec![[4.5 * s, 9.5 * s], [8.0 * s, 6.5 * s], [11.5 * s, 9.5 * s]];
-    Shape::new().stroke_with(pts, false, 1.0, LineCap::Round, color)
-}
-
-fn close_shape(size: f32, color: Color) -> Shape {
-    let m = size * 0.27;
-    let hi = size - m;
-    Shape::new()
-        .line([m, m], [hi, hi], 1.0, LineCap::Round, color)
-        .line([hi, m], [m, hi], 1.0, LineCap::Round, color)
-}
-
-fn download_shape(size: f32, color: Color) -> Shape {
-    let c = size * 0.5;
-    let top = size * 0.18;
-    let tip = size * 0.64;
-    let arm = size * 0.22;
-    let base = size * 0.82;
-    let edge = size * 0.2;
-    Shape::new()
-        .line([c, top], [c, tip], 1.2, LineCap::Round, color)
-        .stroke_with(
-            vec![[c - arm, tip - arm], [c, tip], [c + arm, tip - arm]],
-            false,
-            1.2,
-            LineCap::Round,
-            color,
+fn freeze_strings(frozen: bool) -> (&'static str, &'static str, Control) {
+    if frozen {
+        (
+            "Resume live capture",
+            "Resume live capture",
+            Control::Resume,
         )
-        .line(
-            [edge, base],
-            [size - edge, base],
-            1.2,
-            LineCap::Round,
-            color,
-        )
-}
-
-fn pause_shape(size: f32, color: Color) -> Shape {
-    let top = size * 0.24;
-    let bot = size * 0.76;
-    let lx = size * 0.36;
-    let rx = size * 0.64;
-    Shape::new()
-        .line([lx, top], [lx, bot], 1.4, LineCap::Round, color)
-        .line([rx, top], [rx, bot], 1.4, LineCap::Round, color)
-}
-
-fn play_shape(size: f32, color: Color) -> Shape {
-    let lx = size * 0.32;
-    let rx = size * 0.76;
-    let top = size * 0.24;
-    let bot = size * 0.76;
-    let mid = size * 0.5;
-    Shape::new().fill(vec![[lx, top], [rx, mid], [lx, bot]], color)
+    } else {
+        ("Freeze capture", "Pause live capture", Control::Freeze)
+    }
 }
 
 pub(crate) fn freeze_icon_button<S: 'static>(
@@ -327,51 +277,41 @@ pub(crate) fn freeze_icon_button<S: 'static>(
     icon_size: f32,
 ) -> El {
     let frozen = capture == Capture::Frozen;
-    let color = if frozen {
-        ctx.theme.text_chrome
+    let (a11y, help, control) = freeze_strings(frozen);
+    let (color, shape): (Color, fn(f32, Color) -> Shape) = if frozen {
+        (ctx.theme.text_chrome, play_shape)
     } else {
-        ctx.theme.icon_weak
+        (ctx.theme.icon_weak, pause_shape)
     };
-    let glyph = el().size(icon_size, icon_size).shape(if frozen {
-        play_shape(icon_size, color)
-    } else {
-        pause_shape(icon_size, color)
-    });
-    icon_button(
+    let glyph = el()
+        .size(icon_size, icon_size)
+        .shape(shape(icon_size, color));
+    let mut btn = icon_button(
         key,
         ctx,
-        if frozen {
-            "Resume live capture"
-        } else {
-            "Freeze capture"
-        },
-        if frozen {
-            "Resume live capture"
-        } else {
-            "Freeze window capture and memory view"
-        },
+        a11y,
+        help,
         size,
         4.0,
         false,
         glyph,
-        PerfAction::Control(if frozen {
-            Control::Resume
-        } else {
-            Control::Freeze
-        }),
+        PerfAction::Control(control),
     )
-    .checked(frozen)
+    .checked(frozen);
+    if frozen {
+        btn = btn.fill(ctx.theme.surface_2());
+    }
+    btn
 }
 
 pub(crate) fn export_icon_button<S: 'static>(
     key: &str,
     ctx: &PanelViewCtx<'_, S>,
     has_frames: bool,
-    compact: bool,
     size: f32,
+    icon_size: f32,
 ) -> El {
     let disabled = ctx.export_busy || !has_frames;
-    let icon_size = if compact { 13.0 } else { 12.0 };
     let help = if ctx.export_busy {
         "Exporting performance trace…"
     } else if !has_frames {
@@ -388,34 +328,124 @@ pub(crate) fn export_icon_button<S: 'static>(
         "Export performance trace",
         help,
         size,
-        if compact { 4.0 } else { 3.0 },
+        4.0,
         disabled,
         glyph,
         PerfAction::ExportTrace,
     )
 }
 
-pub(crate) fn pinned_card_controls<S: 'static>(
-    edge_key: &str,
+pub(crate) fn dock_icon_button<S: 'static>(
+    key: &str,
     ctx: &PanelViewCtx<'_, S>,
-    layout: PerfLayout,
-    pin: (Option<f32>, Option<f32>, Option<f32>, Option<f32>),
+    target: PerfLayout,
     size: f32,
     icon_size: f32,
 ) -> El {
-    let mut controls = row()
-        .key(format!("{edge_key}-controls"))
-        .pin(pin.0, pin.1, pin.2, pin.3)
+    let (a11y, help, shape): (&'static str, &'static str, fn(f32, Color) -> Shape) =
+        if target.is_right() {
+            (
+                "Dock performance monitor right",
+                "Dock to right sidebar",
+                dock_right_shape,
+            )
+        } else {
+            (
+                "Dock performance monitor bottom",
+                "Dock to bottom edge",
+                dock_bottom_shape,
+            )
+        };
+    let glyph = el()
+        .size(icon_size, icon_size)
+        .shape(shape(icon_size, ctx.theme.icon_weak));
+    icon_button(
+        key,
+        ctx,
+        a11y,
+        help,
+        size,
+        4.0,
+        false,
+        glyph,
+        PerfAction::SetLayout(target),
+    )
+}
+
+/// Three crisp `20×20 pt` footer icon buttons in Column 1 (`Frame`):
+/// auto-freeze trigger (bolt), clear rolling window (reset), and copy plain-text summary.
+pub(crate) fn frame_footer_controls<S: 'static>(ctx: &PanelViewCtx<'_, S>, capture: Capture) -> El {
+    let theme = &ctx.theme;
+    let armed = capture == Capture::ArmedTrigger;
+    let bolt_color = if armed { theme.amber } else { theme.icon_weak };
+    let trig = icon_button(
+        "ctl-trig",
+        ctx,
+        if armed {
+            "Disarm auto-freeze on slow frame"
+        } else {
+            "Auto-freeze on slow frame"
+        },
+        "Auto-freeze on slow frame",
+        20.0,
+        4.0,
+        false,
+        el().size(12.0, 12.0).shape(bolt_shape(12.0, bolt_color)),
+        PerfAction::Control(if armed { Control::Resume } else { Control::Arm }),
+    )
+    .checked(armed);
+
+    let reset = icon_button(
+        "ctl-reset",
+        ctx,
+        "Clear rolling window",
+        "Clear rolling window",
+        20.0,
+        4.0,
+        false,
+        el().size(12.0, 12.0)
+            .shape(reset_shape(12.0, theme.icon_weak)),
+        PerfAction::Control(Control::Clear),
+    );
+
+    let copy = icon_button(
+        "ctl-copy",
+        ctx,
+        "Copy plain-text summary",
+        "Copy plain-text summary",
+        20.0,
+        4.0,
+        false,
+        el().size(12.0, 12.0)
+            .shape(copy_shape(12.0, theme.icon_weak)),
+        PerfAction::CopySummary,
+    );
+
+    row()
+        .key("perf-controls")
         .gap(2.0)
         .items_center()
-        .shrink_by(0.0);
+        .shrink_by(0.0)
+        .child(trig)
+        .child(reset)
+        .child(copy)
+}
 
-    if !ctx.forced_compact {
+fn toggle_and_close_buttons<S: 'static>(
+    edge_key: &str,
+    ctx: &PanelViewCtx<'_, S>,
+    layout: PerfLayout,
+    size: f32,
+    icon_size: f32,
+) -> (Option<El>, El) {
+    let toggle = if ctx.forced_compact {
+        None
+    } else {
         let compact = layout.is_compact();
         let horizontal = layout.is_right();
         let next_layout = layout.toggle_compact();
         // Symmetric up-chevron base: bottom rotates 0 (up) <-> PI (down); right rotates
-        // -PI/2 (left, inward) <-> +PI/2 (right, outward) and mirrors to +PI/2 <-> -PI/2 in RTL.
+        // -PI/2 (left, inward) <-> +PI/2 (right, outward) and mirrors in RTL.
         let angle = match (horizontal, compact) {
             (false, true) => 0.0,
             (false, false) => PI,
@@ -423,7 +453,7 @@ pub(crate) fn pinned_card_controls<S: 'static>(
             (true, false) => FRAC_PI_2,
         };
         let mut chev_glyph = el()
-            .key(format!("{edge_key}-toggle-glyph"))
+            .key([edge_key, "-toggle-glyph"].concat())
             .size(icon_size, icon_size)
             .origin(0.5, 0.5)
             .rotate(angle)
@@ -432,38 +462,39 @@ pub(crate) fn pinned_card_controls<S: 'static>(
         if horizontal {
             chev_glyph = chev_glyph.mirror_in_rtl();
         }
-        let toggle_btn = icon_button(
-            &format!("{edge_key}-toggle"),
-            ctx,
-            if compact {
-                "Expand performance panel"
-            } else {
-                "Collapse performance panel to tape"
-            },
-            if compact {
-                "Expand full performance monitor"
-            } else {
-                "Collapse to compact tape"
-            },
-            size,
-            4.0,
-            false,
-            chev_glyph,
-            PerfAction::SetLayout(next_layout),
+        Some(
+            icon_button(
+                &[edge_key, "-toggle"].concat(),
+                ctx,
+                if compact {
+                    "Expand performance panel"
+                } else {
+                    "Collapse performance panel to tape"
+                },
+                if compact {
+                    "Expand full performance monitor"
+                } else {
+                    "Collapse to compact tape"
+                },
+                size,
+                4.0,
+                false,
+                chev_glyph,
+                PerfAction::SetLayout(next_layout),
+            )
+            .expanded(!compact),
         )
-        .expanded(!compact);
-        controls = controls.child(toggle_btn);
-    }
+    };
 
     let close_glyph = el()
-        .size(12.0, 12.0)
-        .shape(close_shape(12.0, ctx.theme.icon_weak));
+        .size(11.5, 11.5)
+        .shape(close_shape(11.5, ctx.theme.icon_weak));
     let close_help = match ctx.close_shortcut_hint {
-        Some(hint) => format!("Hide performance monitor ({hint})"),
+        Some(hint) => ["Hide performance monitor (", hint, ")"].concat(),
         None => "Hide performance monitor".to_owned(),
     };
-    let close_btn = icon_button(
-        &format!("{edge_key}-close"),
+    let close = icon_button(
+        &[edge_key, "-close"].concat(),
         ctx,
         "Close performance monitor",
         close_help,
@@ -473,142 +504,177 @@ pub(crate) fn pinned_card_controls<S: 'static>(
         close_glyph,
         PerfAction::Close,
     );
-
-    controls.child(close_btn)
+    (toggle, close)
 }
 
-pub(crate) fn capture_controls<S: 'static>(
-    ctx: &PanelViewCtx<'_, S>,
-    capture: Capture,
-    has_frames: bool,
-    tight: bool,
-) -> El {
-    let theme = &ctx.theme;
-    let armed = capture == Capture::ArmedTrigger;
-    let frozen = capture == Capture::Frozen;
-    let mut bar = row()
-        .key("perf-controls")
-        .gap(if tight { 1.0 } else { 2.0 })
-        .items_center()
-        .shrink_by(0.0)
-        .child(ghost_button(
-            "ctl-trig",
-            ctx,
-            if armed { "Armed" } else { "Trig" },
-            if armed {
-                "Disarm breach freeze trigger"
-            } else {
-                "Arm breach freeze trigger"
-            },
-            if armed {
-                "Disarm breach freeze trigger"
-            } else {
-                "Arm freeze on next frame at or above budget"
-            },
-            Some(armed),
-            armed.then_some(theme.amber),
-            PerfAction::Control(if armed { Control::Resume } else { Control::Arm }),
-        ));
-    if !tight {
-        bar = bar.child(sep_dot("ctl-sep-1", theme));
+/// Exact horizontal width of the pixel-locked bottom-edge dock (`[Dock?] [Pause] [Export?] [Toggle?] [Close]`).
+pub(crate) fn bottom_dock_width<S: 'static>(ctx: &PanelViewCtx<'_, S>, include_dock: bool) -> f32 {
+    let mut n = 2usize; // Pause + Close
+    if include_dock {
+        n += 1;
     }
-    bar = bar.child(ghost_button(
-        "ctl-pause",
-        ctx,
-        if frozen { "Resume" } else { "Pause" },
-        if frozen {
-            "Resume live capture"
-        } else {
-            "Freeze capture"
-        },
-        if frozen {
-            "Resume live capture"
-        } else {
-            "Freeze window capture and memory view"
-        },
-        Some(frozen),
-        None,
-        PerfAction::Control(if frozen {
-            Control::Resume
-        } else {
-            Control::Freeze
-        }),
-    ));
-    if !tight {
-        bar = bar.child(sep_dot("ctl-sep-2", theme));
-    }
-    bar = bar.child(ghost_button(
-        "ctl-reset",
-        ctx,
-        "Reset",
-        "Reset performance counters",
-        "Clear rolling latency window and stage averages",
-        None,
-        None,
-        PerfAction::Control(Control::Clear),
-    ));
-    if !tight {
-        bar = bar.child(sep_dot("ctl-sep-3", theme));
-    }
-    bar = bar.child(ghost_button(
-        "ctl-copy",
-        ctx,
-        "Copy",
-        "Copy performance summary",
-        "Copy plain-text performance summary",
-        None,
-        None,
-        PerfAction::CopySummary,
-    ));
     if ctx.export_enabled {
-        bar = bar.child(export_icon_button(
-            "ctl-export",
-            ctx,
-            has_frames,
-            false,
-            18.0,
-        ));
+        n += 1;
     }
-    bar
+    if !ctx.forced_compact {
+        n += 1;
+    }
+    (n as f32) * BOTTOM_CTL_SIZE + (n.saturating_sub(1) as f32) * 2.0
 }
 
-pub(crate) fn slot_action_link<S: 'static>(
-    key_prefix: &str,
-    ctx: &PanelViewCtx<'_, S>,
-    target: PerfLayout,
-    compact_label: bool,
-    reserve_w: f32,
-) -> El {
-    let (label, a11y, help) = if target.is_right() {
-        (
-            if compact_label { "Right" } else { "Dock right" },
-            "Dock performance monitor right",
-            "Move performance monitor to trailing right edge",
-        )
-    } else {
-        (
-            "Bottom",
-            "Dock performance monitor bottom",
-            "Move performance monitor to bottom edge",
-        )
-    };
-    let mut r = row()
-        .key(format!("{key_prefix}-actions"))
-        .gap(4.0)
-        .items_center()
-        .shrink_by(0.0)
-        .child(ghost_button(
-            &format!("{key_prefix}-flip"),
-            ctx,
-            label,
-            a11y,
-            help,
-            None,
-            None,
-            PerfAction::SetLayout(target),
-        ));
-    if reserve_w > 0.0 {
-        r = r.child(el().size(reserve_w, 1.0).shrink_by(0.0));
+#[derive(Hash)]
+struct DockMemoKey<'a> {
+    layout: PerfLayout,
+    saved_layout: PerfLayout,
+    top_bits: u32,
+    frozen: bool,
+    export_enabled: bool,
+    export_busy: bool,
+    has_frames: bool,
+    forced_compact: bool,
+    close_hint: Option<&'a str>,
+    action_sink_id: usize,
+    theme: PerfTheme,
+}
+
+impl<'a> DockMemoKey<'a> {
+    fn new<S: 'static>(ctx: &PanelViewCtx<'a, S>, layout: PerfLayout, top_bits: u32) -> Self {
+        let w = &ctx.snapshot.window;
+        Self {
+            layout,
+            saved_layout: ctx.saved_layout,
+            top_bits,
+            frozen: w.capture == Capture::Frozen,
+            export_enabled: ctx.export_enabled,
+            export_busy: ctx.export_busy,
+            has_frames: w.has_frames(),
+            forced_compact: ctx.forced_compact,
+            close_hint: ctx.close_shortcut_hint,
+            action_sink_id: ctx.on_action.identity(),
+            theme: ctx.theme,
+        }
     }
-    r
+}
+
+/// Pixel-locked bottom-edge chrome dock pinned flush-right in both `BottomFull` and `BottomTape`
+/// so `[Pause] [Export] [Collapse/Expand] [Close]` keep identical horizontal coordinates across toggle.
+pub(crate) fn pinned_bottom_dock<S: 'static>(
+    ctx: &PanelViewCtx<'_, S>,
+    layout: PerfLayout,
+    top: f32,
+) -> El {
+    let w = &ctx.snapshot.window;
+    let dock_ver = DockMemoKey::new(ctx, layout, f32_canon_bits(top));
+    rune::memo("perf-bottom-controls", dock_ver, || {
+        let is_full = layout == PerfLayout::BottomFull;
+        let (toggle, close) =
+            toggle_and_close_buttons("perf-bottom", ctx, layout, BOTTOM_CTL_SIZE, BOTTOM_CTL_ICON);
+        let mut controls = row()
+            .key("perf-bottom-controls")
+            .pin(None, Some(top), Some(BOTTOM_CTL_RIGHT), None)
+            .gap(2.0)
+            .items_center()
+            .shrink_by(0.0);
+        if is_full {
+            controls = controls.child(dock_icon_button(
+                "bf-flip",
+                ctx,
+                PerfLayout::RightFull,
+                BOTTOM_CTL_SIZE,
+                12.0,
+            ));
+        }
+        controls = controls.child(freeze_icon_button(
+            if is_full { "ctl-pause" } else { "bt-freeze" },
+            ctx,
+            w.capture,
+            BOTTOM_CTL_SIZE,
+            11.0,
+        ));
+        if ctx.export_enabled {
+            controls = controls.child(export_icon_button(
+                if is_full { "ctl-export" } else { "bt-export" },
+                ctx,
+                w.has_frames(),
+                BOTTOM_CTL_SIZE,
+                12.5,
+            ));
+        }
+        if let Some(t) = toggle {
+            controls = controls.child(t);
+        }
+        controls.child(close)
+    })
+}
+
+/// Exact horizontal width of the right-edge dock in `RightFull`.
+pub(crate) fn right_full_dock_width<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> f32 {
+    let mut n = 3usize; // Dock + Pause + Close
+    if ctx.export_enabled {
+        n += 1;
+    }
+    if !ctx.forced_compact {
+        n += 1;
+    }
+    (n as f32) * RIGHT_CTL_SIZE + (n.saturating_sub(1) as f32) * 2.0
+}
+
+/// Pinned right-edge dock for `RightFull` (`[Dock] [Pause] [Export?] [Collapse?] [Close]`) and
+/// `RightTape` (`[Expand] [Close]`, or `[Dock] [Close]` when narrow auto-compact hides expand).
+pub(crate) fn pinned_right_dock<S: 'static>(ctx: &PanelViewCtx<'_, S>, layout: PerfLayout) -> El {
+    let w = &ctx.snapshot.window;
+    let dock_ver = DockMemoKey::new(ctx, layout, 0);
+    rune::memo("perf-right-controls", dock_ver, || {
+        let is_full = layout == PerfLayout::RightFull;
+        let (toggle, close) =
+            toggle_and_close_buttons("perf-right", ctx, layout, RIGHT_CTL_SIZE, RIGHT_CTL_ICON);
+        let mut controls = row()
+            .key("perf-right-controls")
+            .pin(None, Some(RIGHT_CTL_TOP), Some(RIGHT_CTL_RIGHT), None)
+            .gap(2.0)
+            .items_center()
+            .shrink_by(0.0);
+        if is_full {
+            controls = controls.child(dock_icon_button(
+                "rf-flip",
+                ctx,
+                PerfLayout::BottomFull,
+                RIGHT_CTL_SIZE,
+                11.0,
+            ));
+            controls = controls.child(freeze_icon_button(
+                "ctl-pause",
+                ctx,
+                w.capture,
+                RIGHT_CTL_SIZE,
+                10.5,
+            ));
+            if ctx.export_enabled {
+                controls = controls.child(export_icon_button(
+                    "ctl-export",
+                    ctx,
+                    w.has_frames(),
+                    RIGHT_CTL_SIZE,
+                    11.5,
+                ));
+            }
+        } else if ctx.forced_compact {
+            let bottom_target = if ctx.saved_layout.is_compact() {
+                PerfLayout::BottomTape
+            } else {
+                PerfLayout::BottomFull
+            };
+            controls = controls.child(dock_icon_button(
+                "rt-flip",
+                ctx,
+                bottom_target,
+                RIGHT_CTL_SIZE,
+                11.0,
+            ));
+        }
+        if let Some(t) = toggle {
+            controls = controls.child(t);
+        }
+        controls.child(close)
+    })
 }

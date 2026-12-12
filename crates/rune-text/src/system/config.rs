@@ -11,6 +11,7 @@ use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::default_fonts::DEFAULT_FONTS;
 use crate::fonts::face_weights;
 use crate::fonts::families::normalize_emoji_family;
+use crate::fonts::family_features::{FamilyFeatureMap, normalize_family_feature_key, normalize_feature_list};
 use crate::fonts::script_fonts::{ScriptFallbackMap, ScriptTag, parse_script_families};
 use crate::fonts::system_fonts::LoadedFiles;
 use crate::{TextMeasurer, TextSystem};
@@ -48,12 +49,14 @@ enum FontData {
 #[derive(Clone)]
 pub struct FontConfig {
     fonts: Vec<FontData>,
+    lazy_pua_fonts: Vec<&'static [u8]>,
     bundled_fonts: Option<bool>,
     sans: String,
     mono: String,
     system_fonts: Option<bool>,
     emoji_family: Option<String>,
     script_fallbacks: ScriptFallbackMap,
+    family_features: FamilyFeatureMap,
     language: Option<Language>,
     measurer: Option<Rc<dyn TextMeasurer>>,
 }
@@ -68,12 +71,14 @@ impl fmt::Debug for FontConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FontConfig")
             .field("font_count", &self.fonts.len())
+            .field("lazy_pua_font_count", &self.lazy_pua_fonts.len())
             .field("bundled_fonts", &self.bundled_fonts)
             .field("sans", &self.sans)
             .field("mono", &self.mono)
             .field("system_fonts", &self.system_fonts)
             .field("emoji_family", &self.emoji_family)
             .field("script_fallbacks", &self.script_fallbacks)
+            .field("family_features", &self.family_features)
             .field("language", &self.language)
             .field("has_measurer", &self.measurer.is_some())
             .finish()
@@ -87,18 +92,20 @@ impl FontConfig {
     pub fn new() -> Self {
         Self {
             fonts: Vec::new(),
+            lazy_pua_fonts: Vec::new(),
             bundled_fonts: None,
             sans: "Inter".to_owned(),
             mono: "ui-monospace".to_owned(),
             system_fonts: None,
             emoji_family: None,
             script_fallbacks: ScriptFallbackMap::new(),
+            family_features: FamilyFeatureMap::new(),
             language: None,
             measurer: None,
         }
     }
 
-    /// Appends static embedded font slices (TTF, OTF, TTC, or variable fonts).
+    /// Appends static embedded font slices (TTF, OTF, TTC, WOFF2, or variable fonts).
     ///
     /// Unless [`Self::bundled_fonts`] is explicitly set to `true`, supplying one or more custom
     /// fonts replaces the built-in default faces (matching [`TextSystem::new`]).
@@ -107,12 +114,20 @@ impl FontConfig {
         self
     }
 
-    /// Appends owned or shared font bytes (TTF, OTF, TTC, or variable font).
+    /// Appends owned or shared font bytes (TTF, OTF, TTC, WOFF2, or variable font).
     pub fn with_font(mut self, bytes: impl Into<Arc<[u8]>>) -> Self {
         let arc = bytes.into();
         if !arc.is_empty() {
             self.fonts.push(FontData::Owned(arc));
         }
+        self
+    }
+
+    /// Defers static embedded Private Use Area (PUA) font slices (such as Nerd Font icon faces)
+    /// until shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`, `U+F0000..=U+FFFFD`, or
+    /// `U+100000..=U+10FFFD`), keeping them unloaded and zero-copy until needed.
+    pub fn lazy_pua_fonts(mut self, fonts: &[&'static [u8]]) -> Self {
+        self.lazy_pua_fonts.extend(fonts.iter().copied().filter(|b| !b.is_empty()));
         self
     }
 
@@ -156,6 +171,31 @@ impl FontConfig {
             self.script_fallbacks.remove(&key);
         } else {
             self.script_fallbacks.insert(key, names);
+        }
+        self
+    }
+
+    /// Registers default OpenType features (CSS `font-feature-settings`) for `family` on this
+    /// instance. Features apply only to runs shaped with a face of `family` and layer under
+    /// explicit style, element, and span features.
+    pub fn family_features(self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
+        let feats = crate::layout::span::parse_css_features(css.as_ref());
+        self.family_feature_list(family, feats)
+    }
+
+    /// Registers default OpenType `(tag, value)` features for `family` on this instance.
+    pub fn family_feature_list(
+        mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) -> Self {
+        if let Some(key) = normalize_family_feature_key(family.as_ref()) {
+            let feats = normalize_feature_list(features);
+            if feats.is_empty() {
+                self.family_features.remove(&key);
+            } else {
+                self.family_features.insert(key, feats);
+            }
         }
         self
     }
@@ -247,10 +287,19 @@ impl TextSystem {
             true,
             config.system_fonts,
             config.script_fallbacks,
+            config.family_features,
             config.language,
             config.emoji_family,
             config.measurer,
         );
+        if !config.lazy_pua_fonts.is_empty() {
+            let mut state = crate::fonts::lazy_pua::LazyPuaState::Idle;
+            let _effect = crate::fonts::lazy_pua::step(
+                &mut state,
+                crate::fonts::lazy_pua::LazyPuaEvent::Register(&config.lazy_pua_fonts),
+            );
+            text.local_lazy_pua = Some(Box::new(state));
+        }
         text.load_installed(&config.sans);
         text.load_installed(&config.mono);
         text.sync_cjk_fallbacks();
@@ -259,23 +308,42 @@ impl TextSystem {
         text
     }
 
-    /// Registers font bytes (TTF, OTF, TTC, or variable font) into this `TextSystem`'s collection,
+    /// Registers font bytes (TTF, OTF, TTC, WOFF2, or variable font) into this `TextSystem`'s collection,
     /// returning the registered family names in registration order without mutating process-wide
     /// measurement or epoch state. On an isolated instance built via [`Self::with_config`], the
     /// collection is private; on a [`Self::new`] instance backed by a shared default or cached
     /// custom font store, the registered faces are visible to sibling `TextSystem`s sharing that
     /// same collection.
+    #[inline]
     pub fn add_font_bytes(&mut self, bytes: impl Into<Arc<[u8]>>) -> Vec<String> {
-        let arc: Arc<[u8]> = bytes.into();
-        if arc.is_empty() {
+        self.add_font_bytes_inner(bytes.into())
+    }
+
+    /// Registers static embedded font bytes (`&'static [u8]`) into this `TextSystem`'s collection
+    /// with zero heap copy for raw SFNT (TTF, OTF, TTC, or variable font) slices, returning the
+    /// registered family names in registration order without mutating process-wide measurement or
+    /// epoch state.
+    pub fn add_static_font_bytes(&mut self, bytes: &'static [u8]) -> Vec<String> {
+        let Some(blob) = crate::fonts::woff2::normalize_static_font(bytes) else {
             return Vec::new();
-        }
-        let blob = Blob::new(Arc::new(Arc::clone(&arc)));
-        let ids = face_weights::register_blob(
+        };
+        self.register_local_blob(blob)
+    }
+
+    fn add_font_bytes_inner(&mut self, bytes: Arc<[u8]>) -> Vec<String> {
+        let Some(arc) =
+            crate::fonts::woff2::decode_if_woff2(bytes, crate::fonts::full_faces::MAX_FONT_BYTES)
+        else {
+            return Vec::new();
+        };
+        self.register_local_blob(Blob::new(Arc::new(arc)))
+    }
+
+    fn register_local_blob(&mut self, blob: Blob<u8>) -> Vec<String> {
+        let ids = face_weights::register_blob_normalized(
             &mut self.font_cx.collection,
             &mut self.family_aliases,
             blob,
-            arc.as_ref(),
         );
         let mut names = Vec::with_capacity(ids.len());
         for id in ids {

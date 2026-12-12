@@ -109,17 +109,33 @@ impl Messages {
     }
 }
 
+/// The error for a locale index the catalog doesn't have (a cold path of the loaders).
+#[cold]
+#[inline(never)]
+fn no_locale(locale: usize) -> String {
+    format!("no locale {locale}")
+}
+
+/// The error for a run-time span table whose length doesn't match the catalog's key count.
+#[cold]
+#[inline(never)]
+fn span_table_mismatch(bytes: usize, keys: usize) -> String {
+    format!("the span table has {bytes} bytes, the catalog has {keys} keys")
+}
+
 /// Normalizes a BCP 47 tag to lowercase `-`-separated subtags, treating `_` as `-` and
 /// skipping surrounding whitespace or empty segments.
 pub(crate) fn normalize_tag(tag: &str) -> String {
-    let mut out = String::with_capacity(tag.len());
-    for segment in tag.trim().split(['-', '_']).filter(|s| !s.is_empty()) {
+    let trimmed = tag.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for segment in trimmed.split(['-', '_']).filter(|s| !s.is_empty()) {
         if !out.is_empty() {
             out.push('-');
         }
-        for c in segment.chars() {
-            out.push(c.to_ascii_lowercase());
-        }
+        // ASCII-only lowercasing in place: non-ASCII bytes stay as they are.
+        let start = out.len();
+        out.push_str(segment);
+        out[start..].make_ascii_lowercase();
     }
     out
 }
@@ -222,19 +238,18 @@ pub(crate) fn blob<'m, 's>(
     let mut text = String::new();
     let mut spans = Vec::with_capacity(keys.len() * 8);
     for key in keys {
-        let own = message(key);
-        let isolated = if own.is_none() {
-            isolate(key).map(|m| format!("\u{2066}{m}\u{2069}"))
+        let (start, len) = if let Some(message) = message(key) {
+            let start = text.len() as u32;
+            text.push_str(message);
+            (start, message.len() as u32)
+        } else if let Some(fallback) = isolate(key) {
+            let start = text.len() as u32;
+            text.push('\u{2066}');
+            text.push_str(fallback);
+            text.push('\u{2069}');
+            (start, (text.len() - start as usize) as u32)
         } else {
-            None
-        };
-        let (start, len) = match own.or(isolated.as_deref()) {
-            Some(message) => {
-                let start = text.len() as u32;
-                text.push_str(message);
-                (start, message.len() as u32)
-            }
-            None => (u32::MAX, 0),
+            (u32::MAX, 0)
         };
         spans.extend_from_slice(&start.to_le_bytes());
         spans.extend_from_slice(&len.to_le_bytes());
@@ -263,8 +278,8 @@ pub(crate) fn resolve_rtl_fallback<'m, 's>(
     ancestor_message: impl Fn(usize, &str) -> Option<&'s str>,
 ) -> Option<&'s str> {
     if let Some((base, category)) = plural_key(key, plurals) {
-        let other_key = format!("{base}.{}", PluralCategory::Other.suffix());
         if category != PluralCategory::Other {
+            let other_key = [base, ".", PluralCategory::Other.suffix()].concat();
             if own(&other_key).is_some() {
                 return None;
             }
@@ -280,10 +295,10 @@ pub(crate) fn resolve_rtl_fallback<'m, 's>(
         }
         for anc in ancestors {
             if is_rtl(anc) {
-                if ancestor_message(anc, &other_key).is_some() || ancestor_has_any_plural_form(anc, base, &ancestor_message) {
+                if ancestor_message(anc, key).is_some() || ancestor_has_any_plural_form(anc, base, &ancestor_message) {
                     return None;
                 }
-            } else if let Some(msg) = ancestor_message(anc, &other_key) {
+            } else if let Some(msg) = ancestor_message(anc, key) {
                 return Some(msg);
             }
         }
@@ -310,8 +325,13 @@ fn ancestor_has_any_plural_form<'s>(
     base: &str,
     ancestor_message: &impl Fn(usize, &str) -> Option<&'s str>,
 ) -> bool {
+    let mut key = String::with_capacity(base.len() + 6);
+    key.push_str(base);
+    key.push('.');
+    let prefix_len = key.len();
     PluralCategory::ALL.iter().any(|c| {
-        let key = format!("{base}.{}", c.suffix());
+        key.truncate(prefix_len);
+        key.push_str(c.suffix());
         ancestor_message(anc, &key).is_some()
     })
 }
@@ -370,7 +390,7 @@ impl Catalog {
     /// the program doesn't have are skipped, and a key the object lacks falls back through its
     /// BCP 47 parent locales to the source locale. A locale that's here already is left as it is.
     pub fn load_json(&self, locale: usize, json: &str) -> Result<(), String> {
-        let Some(messages) = self.messages.get(locale) else { return Err(format!("no locale {locale}")) };
+        let Some(messages) = self.messages.get(locale) else { return Err(no_locale(locale)) };
         if messages.present() { return Ok(()); }
         let (text, spans) = self.parse_json(locale, json)?;
         messages.publish_owned(text, spans);
@@ -407,10 +427,10 @@ impl Catalog {
     /// entry per key, and one of another length is refused. A locale that's here already is left
     /// as it is.
     pub fn load_blob(&self, locale: usize, text: &'static str, spans: &'static [u8]) -> Result<(), String> {
-        let Some(messages) = self.messages.get(locale) else { return Err(format!("no locale {locale}")) };
+        let Some(messages) = self.messages.get(locale) else { return Err(no_locale(locale)) };
         if messages.present() { return Ok(()); }
         if spans.len() != self.keys.len() * 8 {
-            return Err(format!("the span table has {} bytes, the catalog has {} keys", spans.len(), self.keys.len()));
+            return Err(span_table_mismatch(spans.len(), self.keys.len()));
         }
         messages.publish_with(|| (text, spans));
         Ok(())
@@ -434,6 +454,7 @@ pub struct Key(pub(crate) u32);
 impl Key {
     /// The key called `name` in `keys`, the generated sorted key list. Called in a `const`, a name
     /// missing from the catalog fails the build.
+    #[track_caller]
     pub const fn named(keys: &[&str], name: &str) -> Key {
         match find(keys, name) {
             Some(index) => Key(index as u32),
@@ -454,6 +475,7 @@ pub struct PluralKey(pub(crate) u32);
 impl PluralKey {
     /// The plural base `name` in `plurals`, the generated sorted base list. Called in a `const`,
     /// a base without `.one` and `.other` messages fails the build.
+    #[track_caller]
     pub const fn named(plurals: &[&str], name: &str) -> PluralKey {
         match find(plurals, name) {
             Some(index) => PluralKey(index as u32),
@@ -461,6 +483,13 @@ impl PluralKey {
         }
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<LocaleInfo>() <= 56);
+    assert!(core::mem::size_of::<Key>() == 4);
+    assert!(core::mem::size_of::<PluralKey>() == 4);
+};
 
 /// Binary search for `name` in byte-sorted `keys`, usable in `const`.
 pub const fn find(keys: &[&str], name: &str) -> Option<usize> {

@@ -16,12 +16,17 @@
 #![allow(unsafe_code)]
 
 mod acquire;
+mod cache;
 mod copy;
 mod d3d11;
 mod device;
 pub(crate) mod format;
 mod shared;
 
+pub use ::windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+pub use ::windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 pub use d3d11::D3d11FrameBridge;
 pub use device::adapter_luid;
 pub(crate) use device::{
@@ -29,101 +34,27 @@ pub(crate) use device::{
     release_decoded, release_removed_device,
 };
 pub use shared::SharedTexture;
-pub use ::windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-};
-pub use ::windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::*;
-use ::windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
-use ::windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Device, ID3D12Fence,
-};
-use ::windows::core::{HSTRING, Interface};
-use shared::SharedSource;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
-use std::sync::Weak;
 #[cfg(test)]
-use std::sync::atomic::Ordering;
+use ::windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
+#[cfg(test)]
+use ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+use ::windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+#[cfg(test)]
+use ::windows::core::HSTRING;
+use ::windows::core::Interface;
+use cache::{CachedFence, CachedTexture, RetainedFence, retire_fences_on};
+#[cfg(test)]
+use cache::{STALE_IMPORTS, TextureKey};
+use std::collections::VecDeque;
+use std::sync::Weak;
+
 use wgpu::hal::api::Dx12;
 
-/// How many opened textures and fences an importer keeps across active surfaces.
-const OPENED: usize = 16;
-/// Imports on one surface without touching a cached shared texture before it is considered
-/// abandoned (e.g. a producer recreated handles at the same dimensions). Matches `OPENED` so
-/// producers cycling up to 16 ring textures stay cached without reopening every frame.
-const STALE_IMPORTS: u64 = OPENED as u64;
 /// Owned copy targets kept per active surface: enough to avoid stalling against in-flight
 /// swapchain frames while capping VRAM well below `KEPT_BINDS`.
 const COPY_SLOTS: usize = 3;
-
-enum TextureKey {
-    Named(String),
-    NtHandle(usize),
-}
-
-struct CachedTexture {
-    surface: usize,
-    key: TextureKey,
-    /// Keeps `TextureKey::NtHandle` immune to pointer ABA reuse: valid only while live.
-    handle_live: Option<Weak<OwnedHandle>>,
-    size: [u32; 2],
-    format: Format,
-    array_size: u32,
-    last_import: u64,
-    resource: ID3D12Resource,
-}
-
-impl CachedTexture {
-    fn is_live(&self) -> bool {
-        self.handle_live.as_ref().is_none_or(|w| w.strong_count() > 0)
-    }
-
-    fn matches(&self, surface: usize, source: &SharedSource) -> bool {
-        if self.surface != surface {
-            return false;
-        }
-        match (&self.key, source) {
-            (TextureKey::Named(a), SharedSource::Named(b)) => a == b,
-            (TextureKey::NtHandle(addr), SharedSource::NtHandle(h)) => {
-                *addr == Arc::as_ptr(h) as usize
-                    && self
-                        .handle_live
-                        .as_ref()
-                        .is_some_and(|w| w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(h)))
-            }
-            _ => false,
-        }
-    }
-}
-
-struct CachedFence {
-    surface: usize,
-    role: acquire::FenceRole,
-    name: String,
-    fence: ID3D12Fence,
-    /// Whether `Signal` or `Wait` has been queued on this fence.
-    signaled: bool,
-}
-
-/// `ID3D12Fence` kept alive in a `wgpu` completion callback until the GPU has executed every
-/// queued `ID3D12CommandQueue::Signal` referencing it.
-struct RetainedFence {
-    _fence: ID3D12Fence,
-    #[cfg(test)]
-    in_flight: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-// SAFETY: D3D12 COM objects (`ID3D12Fence`) are free-threaded and `IUnknown::Release` is
-// thread-safe per the D3D12 specification.
-unsafe impl Send for RetainedFence {}
-
-#[cfg(test)]
-impl Drop for RetainedFence {
-    fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 struct PendingSignal {
     surface: usize,
@@ -137,8 +68,8 @@ pub(crate) struct Importer {
     /// Queue used for shared copies and raw `ID3D12CommandQueue::Signal` calls, kept so
     /// evicted or dropped signaled fences can be retired behind a wgpu submission.
     queue: Option<wgpu::Queue>,
-    textures: Vec<CachedTexture>,
-    fences: Vec<CachedFence>,
+    textures: VecDeque<CachedTexture>,
+    fences: VecDeque<CachedFence>,
     /// Per-surface monotonic import counter (keyed by `NativeSurface::key()`).
     import_counts: Vec<(usize, u64)>,
     /// Per-surface ring of owned copy targets, sized lazily up to `COPY_SLOTS`.
@@ -167,6 +98,8 @@ pub(crate) struct Importer {
     in_flight_fences: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     submits: usize,
+    #[cfg(test)]
+    source_wraps: usize,
 }
 
 impl Drop for Importer {
@@ -197,8 +130,8 @@ impl Importer {
         Ok(Self {
             device: device.clone(),
             queue: None,
-            textures: Vec::new(),
-            fences: Vec::new(),
+            textures: VecDeque::new(),
+            fences: VecDeque::new(),
             import_counts: Vec::new(),
             copies: Vec::new(),
             planes: Vec::new(),
@@ -213,6 +146,8 @@ impl Importer {
             in_flight_fences: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             submits: 0,
+            #[cfg(test)]
+            source_wraps: 0,
         })
     }
 
@@ -234,7 +169,11 @@ impl Importer {
         }
         drop(hal);
         let key = planes.resource.as_raw() as usize;
-        let textures = match self.planes.iter().find(|(k, live, _)| *k == key && live.strong_count() > 0) {
+        let textures = match self
+            .planes
+            .iter()
+            .find(|(k, live, _)| *k == key && live.strong_count() > 0)
+        {
             Some((_, _, textures)) => textures.clone(),
             None => {
                 let [w, h] = planes.size;
@@ -255,7 +194,11 @@ impl Importer {
                     .with_plane_slice(plane);
                     // SAFETY: as above; it is only ever sampled.
                     unsafe {
-                        self.device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::RESOURCE)
+                        self.device.create_texture_from_hal::<Dx12>(
+                            hal,
+                            &desc,
+                            wgpu::TextureUses::RESOURCE,
+                        )
                     }
                 };
                 let textures = [
@@ -263,12 +206,14 @@ impl Importer {
                     wrap(wgpu::TextureFormat::Rg8Unorm, w / 2, h / 2, 1),
                 ];
                 self.forget_gone_planes();
-                self.planes.push((key, Arc::downgrade(planes), textures.clone()));
+                self.planes
+                    .push((key, Arc::downgrade(planes), textures.clone()));
                 textures
             }
         };
         // SAFETY: the raw queue only gets a wait, ordered before the work that samples the planes.
-        let raw = unsafe { queue.as_hal::<Dx12>() }.ok_or("decoded video needs wgpu's D3D12 backend")?;
+        let raw =
+            unsafe { queue.as_hal::<Dx12>() }.ok_or("decoded video needs wgpu's D3D12 backend")?;
         // SAFETY: as above; the fence is live and opened on this device.
         unsafe { raw.as_raw().Wait(&planes.fences.ready, value) }
             .map_err(|e| format!("wait for the decoder: {e}"))?;
@@ -283,7 +228,7 @@ impl Importer {
         surface: usize,
         frame: &SharedTexture,
     ) -> Result<fence::ImportStep<([wgpu::Texture; 2], Option<Arc<()>>)>, String> {
-        let copied = self.import_batched(queue, surface, frame);
+        let copied = self.import_batched(queue, surface, frame, 0);
         let errors = self.flush_batch(Some(queue));
         if let Some((_, err)) = errors.into_iter().find(|(s, _)| *s == surface) {
             return Err(err);
@@ -298,6 +243,7 @@ impl Importer {
         queue: &wgpu::Queue,
         surface: usize,
         frame: &SharedTexture,
+        frame_gen: u64,
     ) -> Result<fence::ImportStep<([wgpu::Texture; 2], Option<Arc<()>>)>, String> {
         self.queue = Some(queue.clone());
         let wait = self.prepare_acquire(surface, frame.acquire())?;
@@ -309,16 +255,18 @@ impl Importer {
         let release = frame.take_release();
         let slot_lease = frame.take_slot_lease();
         let fence = match frame.release_info() {
-            Some((name, value)) => {
-                Some((self.fence(surface, name, acquire::FenceRole::Release)?, name.to_owned(), value))
-            }
+            Some((name, value)) => Some((
+                self.fence(surface, name, acquire::FenceRole::Release)?,
+                name.to_owned(),
+                value,
+            )),
             None => {
                 let retired = self.take_surface_fences(surface, acquire::FenceRole::Release, None);
                 self.pending_retire.extend(retired);
                 None
             }
         };
-        let copied = self.encode_copy(surface, import_gen, frame);
+        let copied = self.encode_copy(surface, import_gen, frame_gen, frame);
         if copied.is_ok() {
             if let Some(guard) = release {
                 self.pending_releases.push(guard);
@@ -328,13 +276,19 @@ impl Importer {
             }
             if let Some(w) = wait {
                 if w.name.is_none() {
-                    self.pending_retire.push(self.wrap_retained(w.fence.clone()));
+                    self.pending_retire
+                        .push(self.wrap_retained(w.fence.clone()));
                 }
                 self.pending_waits.push(w);
             }
         }
         if let Some((fence, name, value)) = fence {
-            self.pending_signals.push(PendingSignal { surface, name, fence, value });
+            self.pending_signals.push(PendingSignal {
+                surface,
+                name,
+                fence,
+                value,
+            });
         }
         copied.map(fence::ImportStep::Ready)
     }
@@ -353,9 +307,10 @@ impl Importer {
             fence::WinFenceKind::Named(name) if name.is_empty() => {
                 return Err("D3D12 shared fence name must not be empty".into());
             }
-            fence::WinFenceKind::Named(name) => {
-                (self.fence(surface, name, acquire::FenceRole::Acquire)?, Some(name.clone()))
-            }
+            fence::WinFenceKind::Named(name) => (
+                self.fence(surface, name, acquire::FenceRole::Acquire)?,
+                Some(name.clone()),
+            ),
             fence::WinFenceKind::Handle(h) => {
                 let retired = self.take_surface_fences(surface, acquire::FenceRole::Acquire, None);
                 self.pending_retire.extend(retired);
@@ -365,15 +320,17 @@ impl Importer {
         let done = acquire::is_fence_completed(&d3d, acq.value)?;
         match fence::resolve_wait_strategy(true, done, acq.mode, true) {
             fence::WaitStrategy::ReadyNow => Ok(fence::ImportStep::Ready(None)),
-            fence::WaitStrategy::DeferOffThread => {
-                Ok(fence::ImportStep::Deferred(acquire::make_wait_step(d3d, acq.value)))
+            fence::WaitStrategy::DeferOffThread => Ok(fence::ImportStep::Deferred(
+                acquire::make_wait_step(d3d, acq.value),
+            )),
+            fence::WaitStrategy::GpuWait => {
+                Ok(fence::ImportStep::Ready(Some(acquire::PendingWait {
+                    surface,
+                    name,
+                    fence: d3d,
+                    value: acq.value,
+                })))
             }
-            fence::WaitStrategy::GpuWait => Ok(fence::ImportStep::Ready(Some(acquire::PendingWait {
-                surface,
-                name,
-                fence: d3d,
-                value: acq.value,
-            }))),
         }
     }
 
@@ -408,25 +365,26 @@ impl Importer {
         self.forget_gone_planes();
         // Dropping cached `ID3D12Resource` clones here is GPU-safe: every submitted copy already
         // moved its own COM reference into a `wgpu::Texture` retained by wgpu until completion.
-        self.textures.retain(|e| e.is_live() && is_live_shared(e.surface));
+        self.textures
+            .retain(|e| e.is_live() && is_live_shared(e.surface));
         self.copies.retain(|c| is_live_shared(c.surface));
-        self.import_counts.retain(|(surface, _)| is_live_shared(*surface));
+        self.import_counts
+            .retain(|(surface, _)| is_live_shared(*surface));
         let mut i = 0;
         while i < self.fences.len() {
             if is_live_shared(self.fences[i].surface) {
                 i += 1;
-            } else {
-                let evicted = self.fences.remove(i);
-                if evicted.signaled {
-                    self.pending_retire.push(self.wrap_retained(evicted.fence));
-                }
+            } else if let Some(evicted) = self.fences.remove(i)
+                && evicted.signaled
+            {
+                self.pending_retire.push(self.wrap_retained(evicted.fence));
             }
         }
         self.planes.len() + self.textures.len() + self.copies.len() < before
     }
 
     fn flush_batch(&mut self, queue: Option<&wgpu::Queue>) -> Vec<(usize, String)> {
-        let queue = queue.or(self.queue.as_ref());
+        let queue = queue.cloned().or_else(|| self.queue.clone());
         let encoder = self.pending_copy.take();
         let waits = std::mem::take(&mut self.pending_waits);
         let mut retired = std::mem::take(&mut self.pending_retire);
@@ -436,16 +394,10 @@ impl Importer {
         let mut errors = Vec::new();
         let mut submitted_retire = false;
         if let Some(encoder) = encoder {
-            let (waited_named, wait_errs) = acquire::issue_queue_waits(queue, waits);
+            let (waited_named, wait_errs) = acquire::issue_queue_waits(queue.as_ref(), waits);
             errors.extend(wait_errs);
             for (s, n, f) in waited_named {
-                if let Some(e) = self.fences.iter_mut().rev().find(|e| {
-                    e.surface == s && e.role == acquire::FenceRole::Acquire && e.name == n
-                }) {
-                    e.signaled = true;
-                } else {
-                    retired.push(self.wrap_retained(f));
-                }
+                self.mark_fence_signaled(s, acquire::FenceRole::Acquire, &n, f, &mut retired);
             }
             if !retired.is_empty() || !releases.is_empty() || !leases.is_empty() {
                 encoder.on_submitted_work_done(move || {
@@ -455,7 +407,7 @@ impl Importer {
                 });
                 submitted_retire = true;
             }
-            if let Some(queue) = queue {
+            if let Some(queue) = queue.as_ref() {
                 queue.submit([encoder.finish()]);
                 #[cfg(test)]
                 {
@@ -465,7 +417,7 @@ impl Importer {
         } else {
             drop((waits, releases, leases));
             if !retired.is_empty() {
-                submitted_retire = retire_fences_on(&self.device, queue, retired);
+                submitted_retire = retire_fences_on(&self.device, queue.as_ref(), retired);
                 #[cfg(test)]
                 if submitted_retire {
                     self.submits += 1;
@@ -478,10 +430,13 @@ impl Importer {
         let mut post_signal_retire = Vec::new();
         if !signals.is_empty() {
             // SAFETY: the raw queue only gets Signal calls, ordered after work wgpu already submitted.
-            let raw_queue = queue.and_then(|q| unsafe { q.as_hal::<Dx12>() });
+            let raw_queue = queue.as_ref().and_then(|q| unsafe { q.as_hal::<Dx12>() });
             for sig in signals {
                 let Some(hal) = raw_queue.as_ref() else {
-                    errors.push((sig.surface, "shared textures need wgpu's D3D12 backend".into()));
+                    errors.push((
+                        sig.surface,
+                        "shared textures need wgpu's D3D12 backend".into(),
+                    ));
                     continue;
                 };
                 // SAFETY: `sig.fence` is a live shared fence opened on this device.
@@ -489,20 +444,20 @@ impl Importer {
                     errors.push((sig.surface, format!("signal release fence: {e}")));
                     continue;
                 }
-                if let Some(entry) = self.fences.iter_mut().rev().find(|e| {
-                    e.surface == sig.surface
-                        && e.role == acquire::FenceRole::Release
-                        && e.name == sig.name
-                }) {
-                    entry.signaled = true;
-                } else {
-                    // Surface was evicted (e.g. copy failed) after opening this fence: retire
-                    // the signaled fence strictly after this Signal.
-                    post_signal_retire.push(self.wrap_retained(sig.fence));
-                }
+                // If the surface was evicted (e.g. copy failed) after opening this fence, retire
+                // the signaled fence strictly after this Signal.
+                self.mark_fence_signaled(
+                    sig.surface,
+                    acquire::FenceRole::Release,
+                    &sig.name,
+                    sig.fence,
+                    &mut post_signal_retire,
+                );
             }
         }
-        if !post_signal_retire.is_empty() && retire_fences_on(&self.device, queue, post_signal_retire) {
+        if !post_signal_retire.is_empty()
+            && retire_fences_on(&self.device, queue.as_ref(), post_signal_retire)
+        {
             self.needs_poll = true;
             #[cfg(test)]
             {
@@ -514,40 +469,6 @@ impl Importer {
 
     fn forget_gone_planes(&mut self) {
         self.planes.retain(|(_, live, _)| live.strong_count() > 0);
-    }
-
-    fn wrap_retained(&self, fence: ID3D12Fence) -> RetainedFence {
-        #[cfg(test)]
-        {
-            self.in_flight_fences.fetch_add(1, Ordering::SeqCst);
-            RetainedFence { _fence: fence, in_flight: self.in_flight_fences.clone() }
-        }
-        #[cfg(not(test))]
-        RetainedFence { _fence: fence }
-    }
-
-    fn take_surface_fences(
-        &mut self,
-        surface: usize,
-        role: acquire::FenceRole,
-        keep_name: Option<&str>,
-    ) -> Vec<RetainedFence> {
-        let mut retired = Vec::new();
-        let mut i = 0;
-        while i < self.fences.len() {
-            if self.fences[i].surface == surface
-                && self.fences[i].role == role
-                && keep_name != Some(self.fences[i].name.as_str())
-            {
-                let evicted = self.fences.remove(i);
-                if evicted.signaled {
-                    retired.push(self.wrap_retained(evicted.fence));
-                }
-            } else {
-                i += 1;
-            }
-        }
-        retired
     }
 
     fn next_import_gen(&mut self, surface: usize) -> u64 {
@@ -564,6 +485,7 @@ impl Importer {
         &mut self,
         surface: usize,
         import_gen: u64,
+        frame_gen: u64,
         frame: &SharedTexture,
     ) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
         let fmt = frame.format();
@@ -575,7 +497,7 @@ impl Importer {
                     .into(),
             );
         }
-        let (resource, array_size) = self.texture(surface, import_gen, frame)?;
+        let (source_textures, array_size) = self.texture(surface, import_gen, frame)?;
         let (owned, lease) = copy::acquire_copy_slot(
             &self.device,
             &mut self.copies,
@@ -583,195 +505,55 @@ impl Importer {
             surface,
             frame.size(),
             fmt,
+            frame_gen,
         );
         let encoder = self.pending_copy.get_or_insert_with(|| {
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("shared texture copy"),
-            })
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("shared texture copy"),
+                })
         });
         copy::encode_resource_copy(
-            &self.device,
             encoder,
-            resource,
+            &source_textures,
             frame.size(),
-            fmt,
             array_size,
             frame.array_slice_index(),
             &owned,
         );
         Ok((owned, lease))
     }
-
-    fn texture(
-        &mut self,
-        surface: usize,
-        import_gen: u64,
-        frame: &SharedTexture,
-    ) -> Result<(ID3D12Resource, u32), String> {
-        let size = frame.size();
-        let fmt = frame.format();
-        let slice = frame.array_slice_index();
-        // Drop dead NT handles, mismatched sizes/formats on this surface, or stale entries.
-        let before = self.textures.len();
-        self.textures.retain(|e| {
-            e.is_live()
-                && (e.surface != surface
-                    || (e.size == size
-                        && e.format == fmt
-                        && import_gen.saturating_sub(e.last_import) <= STALE_IMPORTS))
-        });
-        if self.textures.len() < before {
-            self.needs_poll = true;
-        }
-        if let Some(i) = self.textures.iter().position(|e| e.matches(surface, frame.source())) {
-            let array_size = self.textures[i].array_size;
-            if slice >= array_size {
-                return Err(format!(
-                    "shared texture array slice {slice} out of bounds for array size {array_size}"
-                ));
-            }
-            let mut entry = self.textures.remove(i);
-            entry.last_import = import_gen;
-            let resource = entry.resource.clone();
-            self.textures.push(entry);
-            return Ok((resource, array_size));
-        }
-        let (resource, key, handle_live, label): (ID3D12Resource, TextureKey, Option<Weak<OwnedHandle>>, String) =
-            match frame.source() {
-                SharedSource::Named(name) => (
-                    self.open(name)?,
-                    TextureKey::Named(name.clone()),
-                    None,
-                    format!("{name:?}"),
-                ),
-                SharedSource::NtHandle(handle) => (
-                    self.open_handle(handle)?,
-                    TextureKey::NtHandle(Arc::as_ptr(handle) as usize),
-                    Some(Arc::downgrade(handle)),
-                    "NT handle".to_owned(),
-                ),
-            };
-        // SAFETY: a plain query on a live resource.
-        let desc = unsafe { resource.GetDesc() };
-        let array_size = u32::from(desc.DepthOrArraySize);
-        format::validate_shared_resource_desc(
-            desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            desc.Width,
-            desc.Height,
-            array_size,
-            u32::from(desc.MipLevels),
-            desc.SampleDesc.Count,
-            desc.Format.0,
-            size,
-            fmt,
-            slice,
-            &label,
-        )?;
-        if self.textures.len() >= OPENED {
-            self.textures.remove(0);
-            self.needs_poll = true;
-        }
-        self.textures.push(CachedTexture {
-            surface,
-            key,
-            handle_live,
-            size,
-            format: fmt,
-            array_size,
-            last_import: import_gen,
-            resource: resource.clone(),
-        });
-        Ok((resource, array_size))
-    }
-
-    fn fence(&mut self, surface: usize, name: &str, role: acquire::FenceRole) -> Result<ID3D12Fence, String> {
-        if let Some(i) = self
-            .fences
-            .iter()
-            .position(|e| e.surface == surface && e.role == role && e.name == name)
-        {
-            let entry = self.fences.remove(i);
-            let fence = entry.fence.clone();
-            self.fences.push(entry);
-            return Ok(fence);
-        }
-        let fence: ID3D12Fence = self.open(name)?;
-        let mut retired = self.take_surface_fences(surface, role, Some(name));
-        if self.fences.len() >= OPENED {
-            let evicted = self.fences.remove(0);
-            if evicted.signaled {
-                retired.push(self.wrap_retained(evicted.fence));
-            }
-        }
-        self.pending_retire.extend(retired);
-        self.fences.push(CachedFence {
-            surface,
-            role,
-            name: name.to_owned(),
-            fence: fence.clone(),
-            signaled: false,
-        });
-        Ok(fence)
-    }
-
-    fn open<T: Interface>(&self, name: &str) -> Result<T, String> {
-        // SAFETY: only the raw device is borrowed, for the calls below.
-        let hal = unsafe { self.device.as_hal::<Dx12>() }
-            .ok_or("shared textures need wgpu's D3D12 backend")?;
-        let device: &ID3D12Device = hal.raw_device();
-        // SAFETY: opens a named shared object; the handle is closed once the object holds its
-        // own reference.
-        let handle: HANDLE =
-            unsafe { device.OpenSharedHandleByName(&HSTRING::from(name), GENERIC_ALL.0) }
-                .map_err(|e| format!("open shared {name:?}: {e}"))?;
-        let mut object: Option<T> = None;
-        // SAFETY: `handle` is the live handle opened above; `object` receives a new reference.
-        let opened = unsafe { device.OpenSharedHandle(handle, &mut object) };
-        // SAFETY: `handle` is ours and closed once; the opened object keeps the resource alive.
-        unsafe { CloseHandle(handle) }.ok();
-        opened.map_err(|e| format!("open shared {name:?}: {e}"))?;
-        object.ok_or_else(|| format!("open shared {name:?}: no object"))
-    }
-
-    fn open_handle<T: Interface>(&self, handle: &OwnedHandle) -> Result<T, String> {
-        // SAFETY: only the raw device is borrowed, for `OpenSharedHandle`.
-        let hal = unsafe { self.device.as_hal::<Dx12>() }
-            .ok_or("shared textures need wgpu's D3D12 backend")?;
-        let device: &ID3D12Device = hal.raw_device();
-        let mut object: Option<T> = None;
-        // SAFETY: `handle` is a live kernel handle owned by `OwnedHandle`; `OpenSharedHandle`
-        // takes its own internal reference on success and does not close `handle`.
-        unsafe { device.OpenSharedHandle(HANDLE(handle.as_raw_handle()), &mut object) }
-            .map_err(|e| format!("open shared NT handle: {e}"))?;
-        object.ok_or_else(|| "open shared NT handle: no object".into())
-    }
-}
-
-/// Keeps `retired` fences alive until an empty wgpu submission placed strictly after every
-/// earlier raw `ID3D12CommandQueue::Signal` completes on the GPU.
-fn retire_fences_on(
-    device: &wgpu::Device,
-    queue: Option<&wgpu::Queue>,
-    retired: Vec<RetainedFence>,
-) -> bool {
-    if retired.is_empty() {
-        return false;
-    }
-    let Some(queue) = queue else {
-        return false;
-    };
-    let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("retire shared fences"),
-    });
-    encoder.on_submitted_work_done(move || drop(retired));
-    queue.submit([encoder.finish()]);
-    true
 }
 
 impl Importer {
+    /// Shrinks every surface's idle `CopyRing` from `COPY_SLOTS` down to 1 resident slot while
+    /// preserving any actively leased (`in_use > 0`) slots.
+    #[allow(dead_code)]
+    pub(crate) fn trim_idle_copies(&mut self) -> bool {
+        let mut evicted = Vec::new();
+        self.trim_idle_copies_with(u64::MAX, |_| false, &mut evicted)
+    }
+
+    /// Shrinks idle (`current_frame_gen > last_import_frame_gen`) or unshown (`!is_shown`)
+    /// surfaces' `CopyRing`s from `COPY_SLOTS` down to 1 resident slot.
+    pub(crate) fn trim_idle_copies_with(
+        &mut self,
+        current_frame_gen: u64,
+        is_shown: impl Fn(usize) -> bool,
+        evicted_out: &mut Vec<wgpu::Texture>,
+    ) -> bool {
+        let dropped =
+            copy::trim_idle_copy_rings(&mut self.copies, current_frame_gen, is_shown, evicted_out);
+        self.needs_poll |= dropped;
+        dropped
+    }
+
     /// Logical bytes and distinct plane count of unleased copy-ring slots (`in_use == 0`).
     pub(super) fn idle_pool_residency(&self) -> (u64, u32) {
-        self.copies.iter().flat_map(|r| &r.slots).filter(|s| s.in_use.strong_count() == 0)
+        self.copies
+            .iter()
+            .flat_map(|r| &r.slots)
+            .filter(|s| s.in_use.strong_count() == 0)
             .fold((0u64, 0u32), |(b, n), s| {
                 let (sb, sn) = pipeline::copy_slot_bytes(&s.textures);
                 (b.saturating_add(sb), n.saturating_add(sn))
@@ -804,11 +586,18 @@ impl Importer {
     }
 
     pub(super) fn copy_pool_counts(&self) -> Vec<(usize, [u32; 2], usize)> {
-        self.copies.iter().map(|c| (c.surface, c.size, c.slots.len())).collect()
+        self.copies
+            .iter()
+            .map(|c| (c.surface, c.size, c.slots.len()))
+            .collect()
     }
 
     pub(super) fn submit_count(&self) -> usize {
         self.submits
+    }
+
+    pub(super) fn source_wrap_count(&self) -> usize {
+        self.source_wraps
     }
 }
 

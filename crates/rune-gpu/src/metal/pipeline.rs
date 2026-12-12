@@ -3,11 +3,14 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use objc2::rc::Retained;
+use parking_lot::Mutex;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::{NSArray, NSError};
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
-use objc2::rc::Retained;
 use objc2_metal::{
     MTLBinaryArchive, MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor,
     MTLDepthStencilState, MTLDevice, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRenderPipelineDescriptor,
@@ -19,10 +22,10 @@ use wgpu::naga;
 
 use super::cache::PipelineCache;
 use super::derive::{self, Use};
-use super::format::{try_pixel_format, try_vertex_format};
+use super::format::{compact_pixel_format, try_pixel_format, try_vertex_format};
 use super::layout::{LayoutRaw, PipelineLayout};
 use super::resource::{Live, compare};
-use super::shader::{CompileError, Stage, compile};
+use super::shader::{CompileError, CompileErrorKind, Stage, compile};
 use super::{Obj, Shared, send_sync};
 
 /// Metal's buffer slots per stage; vertex buffers count down from the last.
@@ -34,10 +37,85 @@ pub(crate) struct RenderPipeline {
     pub(super) raw: Arc<PipelineRaw>,
 }
 
+/// Per-color-attachment-slot compact wide-color pixel format overrides for a Metal render pass.
+pub(super) type CompactColorTargets =
+    [Option<crate::CompactWideColorFormat>; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+
+/// Borrowed or retained handle to a compiled `MTLRenderPipelineState`, avoiding retain/release
+/// traffic on the common non-XR and single-slot-0 XR paths while supporting arbitrary MRT caching.
+pub(super) enum PipelineStateRef<'a> {
+    Borrowed(&'a ProtocolObject<dyn MTLRenderPipelineState>),
+    Owned(Obj<dyn MTLRenderPipelineState>),
+}
+
+impl std::ops::Deref for PipelineStateRef<'_> {
+    type Target = ProtocolObject<dyn MTLRenderPipelineState>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(state) => state,
+            Self::Owned(state) => state,
+        }
+    }
+}
+
+/// Lazily compiles and caches per-slot 4-byte `BGR10_XR` / `BGR10_XR_sRGB` Metal pipeline states
+/// for pipelines that target `wgpu::TextureFormat::Rgba16Float` on `Apple3+` devices.
+#[derive(Debug)]
+struct XrSpecializer {
+    descriptor: Mutex<Retained<MTLRenderPipelineDescriptor>>,
+    /// Bit `i` is set when color attachment `i` targeted `wgpu::TextureFormat::Rgba16Float`.
+    rgba16f_mask: u8,
+    /// Fast lock-free cache for `[Some(Bgr10Xr), None, ...]` (only slot 0 is XR).
+    slot0_bgr10_xr: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
+    /// Fast lock-free cache for `[Some(Bgr10XrSrgb), None, ...]` (only slot 0 is XR).
+    slot0_bgr10_xr_srgb: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
+    /// Cache for arbitrary per-slot MRT combinations (e.g. slot 1 XR or multiple XR slots).
+    other: Mutex<Vec<(CompactColorTargets, Option<Obj<dyn MTLRenderPipelineState>>)>>,
+}
+
+impl XrSpecializer {
+    fn new(descriptor: Retained<MTLRenderPipelineDescriptor>, rgba16f_mask: u8) -> Self {
+        Self {
+            descriptor: Mutex::new(descriptor),
+            rgba16f_mask,
+            slot0_bgr10_xr: OnceLock::new(),
+            slot0_bgr10_xr_srgb: OnceLock::new(),
+            other: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn compile(&self, shared: &Shared, key: CompactColorTargets) -> Option<Obj<dyn MTLRenderPipelineState>> {
+        let desc = self.descriptor.lock();
+        for (i, slot_xr) in key.iter().enumerate() {
+            if (self.rgba16f_mask & (1u8 << i)) != 0 {
+                // SAFETY: `i` was validated `< fragment.targets.len() <= max_targets <= 8` at creation.
+                let attachment = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+                let mtl_fmt = match slot_xr {
+                    Some(compact) => compact_pixel_format(*compact),
+                    None => MTLPixelFormat::RGBA16Float,
+                };
+                attachment.setPixelFormat(mtl_fmt);
+            }
+        }
+        shared
+            .device
+            .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                &desc,
+                MTLPipelineOption::empty(),
+                None,
+            )
+            .ok()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PipelineRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope.
     pub(super) state: Option<Obj<dyn MTLRenderPipelineState>>,
+    /// Present only for valid pipelines targeting `Rgba16Float` on `Apple3+` devices.
+    xr: Option<Box<XrSpecializer>>,
     pub(super) depth_stencil: Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>,
     pub(super) layout: Arc<LayoutRaw>,
     pub(super) primitive: MTLPrimitiveType,
@@ -55,22 +133,122 @@ pub(crate) struct PipelineRaw {
 }
 send_sync!(PipelineRaw);
 
-pub(super) fn vertex_slot(index: u32) -> usize { MAX_BUFFERS - 1 - index as usize }
-
-struct PipelineError {
-    validation: bool,
-    message: String,
+impl PipelineRaw {
+    /// Returns the `MTLRenderPipelineState` matching per-slot `compact_targets`: the base `state`
+    /// when no `Rgba16Float` target slot binds a compact XR attachment, or a lazily compiled and
+    /// cached per-slot `BGR10_XR` / `BGR10_XR_sRGB` specialization that rewrites only the exact
+    /// `Rgba16Float` slots bound to XR targets while keeping FP16 offscreen slots as `RGBA16Float`.
+    pub(super) fn state_for_target<'a>(
+        &'a self,
+        shared: impl FnOnce() -> Arc<Shared>,
+        compact_targets: CompactColorTargets,
+    ) -> Option<PipelineStateRef<'a>> {
+        if compact_targets == [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS] {
+            return self.state.as_deref().map(PipelineStateRef::Borrowed);
+        }
+        let Some(xr) = self.xr.as_deref() else {
+            return self.state.as_deref().map(PipelineStateRef::Borrowed);
+        };
+        let mut key = [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+        let mut any = false;
+        for (i, slot_xr) in compact_targets.iter().copied().enumerate() {
+            if (xr.rgba16f_mask & (1u8 << i)) != 0 && slot_xr.is_some() {
+                key[i] = slot_xr;
+                any = true;
+            }
+        }
+        if !any {
+            return self.state.as_deref().map(PipelineStateRef::Borrowed);
+        }
+        if key[1..].iter().all(Option::is_none)
+            && let Some(compact) = key[0]
+        {
+            let slot = match compact {
+                crate::CompactWideColorFormat::Bgr10Xr => &xr.slot0_bgr10_xr,
+                crate::CompactWideColorFormat::Bgr10XrSrgb => &xr.slot0_bgr10_xr_srgb,
+            };
+            if let Some(cached) = slot.get() {
+                return cached.as_deref().map(PipelineStateRef::Borrowed);
+            }
+            let shared = shared();
+            return slot
+                .get_or_init(|| xr.compile(&shared, key))
+                .as_deref()
+                .map(PipelineStateRef::Borrowed);
+        }
+        if let Some((_, cached)) = xr.other.lock().iter().find(|(k, _)| *k == key) {
+            return cached.clone().map(PipelineStateRef::Owned);
+        }
+        let shared = shared();
+        let compiled = xr.compile(&shared, key);
+        let mut other = xr.other.lock();
+        if let Some((_, cached)) = other.iter().find(|(k, _)| *k == key) {
+            return cached.clone().map(PipelineStateRef::Owned);
+        }
+        other.push((key, compiled.clone()));
+        compiled.map(PipelineStateRef::Owned)
+    }
 }
 
-impl PipelineError {
-    fn validation(message: String) -> Self { Self { validation: true, message } }
-    fn internal(message: String) -> Self { Self { validation: false, message } }
-    fn from_compile(err: CompileError) -> Self {
-        match err {
-            CompileError::Validation(msg) => Self::validation(msg),
-            CompileError::Internal(msg) => Self::internal(msg),
+pub(super) fn vertex_slot(index: u32) -> usize { MAX_BUFFERS - 1 - index as usize }
+
+/// Resolves an explicit pipeline layout or derives one from `uses`.
+/// Returns `Ok(None)` when the caller passed an already-invalid layout (do not re-report).
+pub(super) fn resolve_or_derive_layout<'a>(shared: &Shared, layout: Option<&wgpu::PipelineLayout>, uses: impl IntoIterator<Item = Use<'a>>) -> Result<Option<Arc<LayoutRaw>>, CompileError> {
+    match layout {
+        Some(layout) => match layout.as_custom::<PipelineLayout>() {
+            Some(pl) if pl.raw.invalid => Ok(None),
+            Some(pl) => Ok(Some(pl.raw.clone())),
+            None => Err(CompileError::validation("pipeline layout does not belong to Rune's Metal backend")),
+        },
+        None => {
+            let uses: Vec<_> = uses.into_iter().collect();
+            derive::layout(&uses, shared.device_features, shared.binding_array_limits, shared.ray_query_limits).map(Some).map_err(CompileError::validation)
         }
     }
+}
+
+/// Builds a Metal pipeline state (using `cache` when present), disabling precompiled builtins and
+/// recompiling once from WGSL if `used_builtin` was true and the first build failed.
+pub(super) fn make_state_with_builtin_retry<T>(
+    shared: &Shared, cache: Option<&wgpu::PipelineCache>, used_builtin: bool,
+    set_archives: impl Fn(&NSArray<ProtocolObject<dyn MTLBinaryArchive>>),
+    add_to_archive: impl Fn(&ProtocolObject<dyn MTLBinaryArchive>) -> bool,
+    make: impl Fn(MTLPipelineOption) -> Result<T, Retained<NSError>>,
+    recompile: impl FnOnce() -> Result<(), CompileError>,
+) -> Result<T, CompileError> {
+    let attempt = || match PipelineCache::of(cache) {
+        Some(cache) => cache.make(&set_archives, &add_to_archive, &make),
+        None => make(MTLPipelineOption::empty()),
+    }.map_err(|e| e.localizedDescription().to_string());
+    match attempt() {
+        Ok(state) => Ok(state),
+        Err(err) if used_builtin => {
+            shared.disable_builtin();
+            recompile()?;
+            attempt().map_err(|retry_err| CompileError::internal(format!("{retry_err} (after builtin metallib failed: {err})")))
+        }
+        Err(err) => Err(CompileError::internal(err)),
+    }
+}
+
+/// Routes a pipeline creation error to the active error scope or uncaptured handler.
+pub(super) fn report_pipeline_error(shared: &Shared, label: &str, error: CompileError) {
+    let (is_validation, text) = match error.into_kind() {
+        CompileErrorKind::Validation(msg) => (true, msg),
+        CompileErrorKind::Internal(msg) => (false, msg),
+    };
+    let msg = format!("{label}: {text}");
+    if is_validation || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+        shared.report(wgpu::ErrorFilter::Validation, msg);
+    }
+}
+
+fn attachment_format(format: wgpu::TextureFormat, kind: &str) -> Result<MTLPixelFormat, CompileError> {
+    if format.is_compressed() {
+        return Err(CompileError::validation(format!("compressed texture format {format:?} cannot be used as a {kind} attachment")));
+    }
+    try_pixel_format(format).ok_or_else(|| CompileError::validation(super::unsupported_message(format_args!("texture format {format:?}"))))
 }
 
 fn blend_factor(factor: wgpu::BlendFactor) -> MTLBlendFactor {
@@ -217,148 +395,110 @@ fn depth_stencil_descriptor(state: &wgpu::DepthStencilState) -> Retained<MTLDept
 
 pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor<'_>) -> RenderPipeline {
     let label = desc.label.unwrap_or("pipeline");
-    // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
-    let layout = match desc.layout {
-        Some(layout) => match layout.as_custom::<PipelineLayout>() {
-            Some(pl) if pl.raw.invalid => {
-                return RenderPipeline {
-                    shared: shared.clone(),
-                    raw: Arc::new(PipelineRaw {
-                        state: None,
-                        depth_stencil: None,
-                        layout: PipelineLayout::empty(),
-                        primitive: topology(desc.primitive.topology).1,
-                        cull: MTLCullMode::None,
-                        winding: MTLWinding::CounterClockwise,
-                        fill: MTLTriangleFillMode::Fill,
-                        depth_clip: MTLDepthClipMode::Clip,
-                        pass_context: crate::bundle_check::PassContext::default(),
-                        writes_depth: false,
-                        writes_stencil: false,
-                        sized: [Vec::new(), Vec::new()],
-                        _live: None,
-                    }),
-                };
-            }
-            Some(pl) => Ok(pl.raw.clone()),
-            None => Err("pipeline layout does not belong to Rune's Metal backend".into()),
-        },
-        None => {
-            let vertex = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
-            let fragment = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
-            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>(), shared.device_features, shared.binding_array_limits, shared.ray_query_limits)
-        }
-    };
     let (class, primitive) = topology(desc.primitive.topology);
     let points = class == MTLPrimitiveTopologyClass::Point;
-    let d = MTLRenderPipelineDescriptor::new();
-    #[cfg(debug_assertions)]
-    if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
+    let vertex_use = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
+    let fragment_use = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
     let max_targets = shared.max_color_attachments;
-    type Built = (Obj<dyn MTLRenderPipelineState>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(naga::ResourceBinding, u32)>; 2]);
-    let built = layout.map_err(PipelineError::validation).and_then(|layout| (|| -> Result<Built, PipelineError> {
-        let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants,
-            kind: naga::ShaderStage::Vertex };
-        let vs = compile(shared, &vertex, &layout, 0, points).map_err(PipelineError::from_compile)?;
-        let mut used_builtin = vs.from_builtin;
-        d.setVertexFunction(Some(&vs.function));
-        let mut sized = [vs.sized, Vec::new()];
-        if let Some(fragment) = &desc.fragment {
-            let stage = Stage { module: fragment.module, entry: fragment.entry_point, constants: fragment.compilation_options.constants,
-                kind: naga::ShaderStage::Fragment };
-            let fs = compile(shared, &stage, &layout, 1, points).map_err(PipelineError::from_compile)?;
-            used_builtin |= fs.from_builtin;
-            d.setFragmentFunction(Some(&fs.function));
-            sized[1] = fs.sized;
-            if fragment.targets.len() > max_targets {
-                return Err(PipelineError::validation(super::unsupported_message(format_args!("more than {max_targets} color targets"))));
-            }
-            for (i, target) in fragment.targets.iter().enumerate() {
-                // SAFETY: `i < fragment.targets.len() <= max_targets <= 8`, within Metal's color attachment array.
-                let attachment = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
-                let Some(target) = target else { attachment.setPixelFormat(MTLPixelFormat::Invalid); continue };
-                if target.format.is_compressed() {
-                    return Err(PipelineError::validation(format!("compressed texture format {:?} cannot be used as a color attachment", target.format)));
-                }
-                let fmt = try_pixel_format(target.format)
-                    .ok_or_else(|| PipelineError::validation(super::unsupported_message(format_args!("texture format {:?}", target.format))))?;
-                attachment.setPixelFormat(fmt);
-                attachment.setWriteMask(write_mask(target.write_mask));
-                if let Some(blend) = target.blend {
-                    attachment.setBlendingEnabled(true);
-                    attachment.setRgbBlendOperation(blend_operation(blend.color.operation));
-                    attachment.setSourceRGBBlendFactor(blend_factor(blend.color.src_factor));
-                    attachment.setDestinationRGBBlendFactor(blend_factor(blend.color.dst_factor));
-                    attachment.setAlphaBlendOperation(blend_operation(blend.alpha.operation));
-                    attachment.setSourceAlphaBlendFactor(blend_factor(blend.alpha.src_factor));
-                    attachment.setDestinationAlphaBlendFactor(blend_factor(blend.alpha.dst_factor));
-                }
-            }
-        } else if desc.depth_stencil.is_none() {
-            // Metal validation requires at least one attachment pixel format on attachmentless pipelines.
-            d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
-        }
-        let depth_stencil = match &desc.depth_stencil {
-            Some(ds) => {
-                if ds.format.is_compressed() {
-                    return Err(PipelineError::validation(format!("compressed texture format {:?} cannot be used as a depth-stencil attachment", ds.format)));
-                }
-                let fmt = try_pixel_format(ds.format)
-                    .ok_or_else(|| PipelineError::validation(super::unsupported_message(format_args!("texture format {:?}", ds.format))))?;
-                if ds.format.has_depth_aspect() {
-                    d.setDepthAttachmentPixelFormat(fmt);
-                }
-                if ds.format.has_stencil_aspect() {
-                    d.setStencilAttachmentPixelFormat(fmt);
-                }
-                let ds_desc = depth_stencil_descriptor(ds);
-                let ds_state = shared.device.newDepthStencilStateWithDescriptor(&ds_desc)
-                    .ok_or_else(|| PipelineError::internal("Metal refused depth stencil state".to_owned()))?;
-                Some((ds_state, ds.bias))
-            }
-            None => None,
-        };
-        let vdesc = vertex_descriptor(desc.vertex.buffers).map_err(PipelineError::validation)?;
-        d.setVertexDescriptor(vdesc.as_deref());
-        // SAFETY: the class matches the primitive type every draw with this pipeline uses.
-        unsafe { d.setInputPrimitiveTopology(class) };
-        d.setRasterSampleCount(desc.multisample.count.max(1) as usize);
-        d.setAlphaToCoverageEnabled(desc.multisample.alpha_to_coverage_enabled);
-        let make_state = || {
-            let make = |options| shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(&d, options, None);
-            match PipelineCache::of(desc.cache) {
-                Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
-                None => make(MTLPipelineOption::empty()),
-            }.map_err(|e| e.localizedDescription().to_string())
-        };
-        let state = match make_state() {
-            Ok(state) => state,
-            Err(err) if used_builtin => {
-                shared.disable_builtin();
-                let vs = compile(shared, &vertex, &layout, 0, points).map_err(PipelineError::from_compile)?;
+    type Built = (Obj<dyn MTLRenderPipelineState>, Option<Box<XrSpecializer>>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(naga::ResourceBinding, u32)>; 2]);
+    // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
+    let built = resolve_or_derive_layout(shared, desc.layout, [Some(vertex_use), fragment_use].into_iter().flatten()).and_then(|layout| {
+        let Some(layout) = layout else { return Ok(None) };
+        let d = MTLRenderPipelineDescriptor::new();
+        #[cfg(debug_assertions)]
+        if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
+        (|| -> Result<Built, CompileError> {
+            let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants, kind: naga::ShaderStage::Vertex };
+            let fragment_stage = desc.fragment.as_ref().map(|f| Stage {
+                module: f.module, entry: f.entry_point, constants: f.compilation_options.constants, kind: naga::ShaderStage::Fragment,
+            });
+            let compile_stages = |sized: &mut [Vec<(naga::ResourceBinding, u32)>; 2]| -> Result<bool, CompileError> {
+                let vs = compile(shared, &vertex, &layout, 0, points)?;
+                let mut used_builtin = vs.from_builtin;
                 d.setVertexFunction(Some(&vs.function));
                 sized[0] = vs.sized;
-                if let Some(fragment) = &desc.fragment {
-                    let stage = Stage { module: fragment.module, entry: fragment.entry_point, constants: fragment.compilation_options.constants,
-                        kind: naga::ShaderStage::Fragment };
-                    let fs = compile(shared, &stage, &layout, 1, points).map_err(PipelineError::from_compile)?;
+                if let Some(stage) = &fragment_stage {
+                    let fs = compile(shared, stage, &layout, 1, points)?;
+                    used_builtin |= fs.from_builtin;
                     d.setFragmentFunction(Some(&fs.function));
                     sized[1] = fs.sized;
                 }
-                make_state().map_err(|retry_err| PipelineError::internal(format!("{retry_err} (after builtin metallib failed: {err})")))?
+                Ok(used_builtin)
+            };
+            let mut sized = [Vec::new(), Vec::new()];
+            let used_builtin = compile_stages(&mut sized)?;
+            let mut rgba16f_mask = 0u8;
+            if let Some(fragment) = &desc.fragment {
+                if fragment.targets.len() > max_targets {
+                    return Err(CompileError::validation(super::unsupported_message(format_args!("more than {max_targets} color targets"))));
+                }
+                for (i, target) in fragment.targets.iter().enumerate() {
+                    // SAFETY: `i < fragment.targets.len() <= max_targets <= 8`, within Metal's color attachment array.
+                    let attachment = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
+                    let Some(target) = target else { attachment.setPixelFormat(MTLPixelFormat::Invalid); continue };
+                    if target.format == wgpu::TextureFormat::Rgba16Float && i < 8 {
+                        rgba16f_mask |= 1u8 << i;
+                    }
+                    attachment.setPixelFormat(attachment_format(target.format, "color")?);
+                    attachment.setWriteMask(write_mask(target.write_mask));
+                    if let Some(blend) = target.blend {
+                        attachment.setBlendingEnabled(true);
+                        attachment.setRgbBlendOperation(blend_operation(blend.color.operation));
+                        attachment.setSourceRGBBlendFactor(blend_factor(blend.color.src_factor));
+                        attachment.setDestinationRGBBlendFactor(blend_factor(blend.color.dst_factor));
+                        attachment.setAlphaBlendOperation(blend_operation(blend.alpha.operation));
+                        attachment.setSourceAlphaBlendFactor(blend_factor(blend.alpha.src_factor));
+                        attachment.setDestinationAlphaBlendFactor(blend_factor(blend.alpha.dst_factor));
+                    }
+                }
+            } else if desc.depth_stencil.is_none() {
+                // Metal validation requires at least one attachment pixel format on attachmentless pipelines.
+                d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
             }
-            Err(err) => return Err(PipelineError::internal(err)),
-        };
-        Ok((state, depth_stencil, sized))
-    })().map(|built| (built, layout)));
-    let ((state, depth_stencil, sized), layout) = match built {
-        Ok(((state, depth_stencil, sized), layout)) => ((Some(state), depth_stencil, sized), layout),
+            let depth_stencil = match &desc.depth_stencil {
+                Some(ds) => {
+                    let fmt = attachment_format(ds.format, "depth-stencil")?;
+                    if ds.format.has_depth_aspect() { d.setDepthAttachmentPixelFormat(fmt); }
+                    if ds.format.has_stencil_aspect() { d.setStencilAttachmentPixelFormat(fmt); }
+                    let ds_desc = depth_stencil_descriptor(ds);
+                    let ds_state = shared.device.newDepthStencilStateWithDescriptor(&ds_desc)
+                        .ok_or_else(|| CompileError::internal("Metal refused depth stencil state"))?;
+                    Some((ds_state, ds.bias))
+                }
+                None => None,
+            };
+            let vdesc = vertex_descriptor(desc.vertex.buffers).map_err(CompileError::validation)?;
+            d.setVertexDescriptor(vdesc.as_deref());
+            // SAFETY: the class matches the primitive type every draw with this pipeline uses.
+            unsafe { d.setInputPrimitiveTopology(class) };
+            d.setRasterSampleCount(desc.multisample.count.max(1) as usize);
+            d.setAlphaToCoverageEnabled(desc.multisample.alpha_to_coverage_enabled);
+            let state = make_state_with_builtin_retry(
+                shared, desc.cache, used_builtin,
+                |archives| d.setBinaryArchives(Some(archives)),
+                |archive| archive.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok(),
+                |options| shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(&d, options, None),
+                || compile_stages(&mut sized).map(|_| ()),
+            )?;
+            let xr = if shared.supports_bgr10_xr && rgba16f_mask != 0 {
+                if desc.cache.is_some()
+                    && objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0)
+                {
+                    d.setBinaryArchives(None);
+                }
+                Some(Box::new(XrSpecializer::new(d, rgba16f_mask)))
+            } else {
+                None
+            };
+            Ok((state, xr, depth_stencil, sized))
+        })().map(|built| Some((built, layout)))
+    });
+    let ((state, xr, depth_stencil, sized), layout) = match built {
+        Ok(Some(((state, xr, depth_stencil, sized), layout))) => ((Some(state), xr, depth_stencil, sized), layout),
+        Ok(None) => ((None, None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty()),
         Err(error) => {
-            let msg = format!("{label}: {}", error.message);
-            if error.validation || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
-                shared.report(wgpu::ErrorFilter::Validation, msg);
-            }
-            ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
+            report_pipeline_error(shared, label, error);
+            ((None, None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
         }
     };
     let mut color_buf = [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
@@ -387,6 +527,7 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
     let _live = state.is_some().then(|| Live::new(&shared.render_pipelines));
     let raw = PipelineRaw {
         state,
+        xr,
         depth_stencil,
         layout,
         primitive,

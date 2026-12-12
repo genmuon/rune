@@ -65,6 +65,7 @@ pub enum IconCacheKey {
 /// rasterization paths with zero string allocation.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IconData<'a> {
+    #[cfg_attr(not(all(debug_assertions, not(all(target_arch = "wasm32", target_os = "unknown")))), allow(dead_code))]
     pub(crate) name: &'a str,
     pub(crate) view: f32,
     pub(crate) body: &'a str,
@@ -427,7 +428,7 @@ impl IconSource {
     #[inline]
     pub fn cache_key(&self) -> IconCacheKey {
         match self {
-            Self::Static(ic) => IconCacheKey::Static(std::ptr::from_ref(*ic) as usize),
+            Self::Static(ic) => IconCacheKey::Static(std::ptr::from_ref(*ic).addr()),
             Self::Dynamic(owned) => IconCacheKey::Dynamic(owned.id()),
         }
     }
@@ -440,7 +441,7 @@ impl IconSource {
                 let swapped = super::swapped(ic);
                 (
                     IconData::from_icon(swapped),
-                    IconCacheKey::Static(std::ptr::from_ref(swapped) as usize),
+                    IconCacheKey::Static(std::ptr::from_ref(swapped).addr()),
                 )
             }
             Self::Dynamic(owned) => (

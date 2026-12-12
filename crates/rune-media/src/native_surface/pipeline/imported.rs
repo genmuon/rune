@@ -1,5 +1,45 @@
 use super::super::*;
 
+/// Reference-counted web GPU plane owner shared by a `ByteSlot` and/or `Imported` entries
+/// reusing the same underlying texture(s). Once the last strong holder drops, destroys each
+/// distinct plane via `rune_staging::retire_texture` unless disarmed by `mark_exported`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct OwnedPlanes {
+    textures: [wgpu::Texture; 2],
+    exported: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl OwnedPlanes {
+    #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    pub(crate) fn new(textures: [wgpu::Texture; 2], exported: bool) -> Arc<Self> {
+        Arc::new(Self {
+            textures,
+            exported: std::sync::atomic::AtomicBool::new(exported),
+        })
+    }
+
+    #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    pub(crate) fn mark_exported(&self) {
+        self.exported.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for OwnedPlanes {
+    fn drop(&mut self) {
+        if self.exported.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let [t0, t1] = self.textures.clone();
+        let same = t0 == t1;
+        rune_staging::retire_texture(t0);
+        if !same {
+            rune_staging::retire_texture(t1);
+        }
+    }
+}
+
 pub(crate) struct Imported {
     pub(super) frame: Arc<Frame>,
     pub(super) textures: [wgpu::Texture; 2],
@@ -11,6 +51,20 @@ pub(crate) struct Imported {
     /// Keeps a pooled copy target reserved while this `Imported` is live (in `cache`,
     /// `Prepared`, `ImportedSurface`, or an in-flight submission callback).
     pub(super) _lease: Option<Arc<()>>,
+    /// Explicit `wasm32` GPU texture owner destroyed when zero strong holders remain (unless
+    /// exported to an external caller via `ImportedSurface`).
+    #[cfg(target_arch = "wasm32")]
+    pub(super) owned: Option<Arc<OwnedPlanes>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Imported {
+    #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    pub(super) fn mark_exported(&self) {
+        if let Some(owned) = &self.owned {
+            owned.mark_exported();
+        }
+    }
 }
 
 /// A [`NativeSurface`]'s current frame imported onto a `wgpu::Device` as GPU texture plane(s).
@@ -76,14 +130,45 @@ impl ImportedSurface {
         }
     }
 
-    /// Buffer dimensions `[width, height]` in pixels, before applying [`Self::orient`].
+    /// Buffer dimensions `[width, height]` in pixels, before applying crop, SAR, or [`Self::orient`].
     pub fn size(&self) -> [u32; 2] {
         self.imported.frame.size
     }
 
-    /// Upright dimensions `[width, height]` in pixels after applying [`Self::orient`].
+    /// Upright display dimensions `[display_width, display_height]` in pixels after applying crop,
+    /// sample aspect ratio, and [`Self::orient`].
     pub fn upright_size(&self) -> [u32; 2] {
-        self.imported.frame.orient.upright(self.imported.frame.size)
+        self.imported.frame.meta.display.display_size()
+    }
+
+    /// Final upright display dimensions `[display_width, display_height]` in pixels.
+    pub fn display_size(&self) -> [u32; 2] {
+        self.imported.frame.meta.display.display_size()
+    }
+
+    /// Final upright display width in pixels.
+    pub fn display_width(&self) -> u32 {
+        self.imported.frame.meta.display.display_width()
+    }
+
+    /// Final upright display height in pixels.
+    pub fn display_height(&self) -> u32 {
+        self.imported.frame.meta.display.display_height()
+    }
+
+    /// Full normalized display geometry (coded size, crop, sample aspect ratio, and orientation).
+    pub fn display_geometry(&self) -> crate::frame::DisplayGeometry {
+        self.imported.frame.meta.display
+    }
+
+    /// Active clean-aperture crop rectangle in coded buffer pixels.
+    pub fn crop(&self) -> crate::frame::CropRect {
+        self.imported.frame.meta.display.crop()
+    }
+
+    /// Normalized sample aspect ratio.
+    pub fn sample_aspect(&self) -> crate::frame::SampleAspect {
+        self.imported.frame.meta.display.sample_aspect()
     }
 
     /// Pixel format and range of the imported plane(s).
@@ -203,3 +288,108 @@ pub(crate) fn copy_slot_bytes(textures: &[wgpu::Texture; 2]) -> (u64, u32) {
     }
 }
 
+pub(super) fn needs_submit_tracking(imported: &Imported) -> bool {
+    if imported._lease.is_some() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if let Source::PixelBuffer(b) = &imported.frame.source && b.needs_gpu_wait() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if matches!(imported.frame.source, Source::Decoded(..)) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(imported.frame.source, Source::Dmabuf(..)) {
+        return true;
+    }
+    #[cfg(target_os = "android")]
+    if matches!(imported.frame.source, Source::HardwareBuffer(..)) {
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn stage_wgpu_waits<'a>(
+    queue: &wgpu::Queue,
+    frames: impl IntoIterator<Item = &'a Arc<Imported>>,
+) {
+    let mut seen: Vec<usize> = Vec::new();
+    for imp in frames {
+        let ptr = Arc::as_ptr(&imp.frame).addr();
+        if seen.contains(&ptr) { continue; }
+        if let Source::PixelBuffer(b) = &imp.frame.source && b.stage_wgpu_wait(queue) {
+            seen.push(ptr);
+        }
+    }
+}
+
+/// Platform-specific Vulkan direct-sample barrier command buffers bracketing a render or
+/// standalone compositor submission (Linux dmabuf and Android `AHardwareBuffer`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) struct DirectSubmitBarriers {
+    #[cfg(target_os = "linux")]
+    inner: Option<linux::DirectBarriers>,
+    #[cfg(target_os = "android")]
+    inner: Option<android::DirectBarriers>,
+}
+
+/// Keeps staged binary `sync_file` wait semaphores alive until the GPU submission completes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) struct DirectSubmitSems(#[allow(dead_code)] Option<Box<dyn Send + 'static>>);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn prepare_direct_submit<'a>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frames: impl IntoIterator<Item = &'a Arc<Imported>>,
+) -> (DirectSubmitBarriers, DirectSubmitSems) {
+    #[cfg(target_os = "linux")]
+    {
+        let (inner, sems) = linux::prepare_direct_submit(
+            device,
+            queue,
+            frames.into_iter().filter_map(|imp| match &imp.frame.source {
+                Source::Dmabuf(d) => Some(d),
+                _ => None,
+            }),
+        );
+        (
+            DirectSubmitBarriers { inner },
+            DirectSubmitSems(sems.map(|g| Box::new(g) as Box<dyn Send + 'static>)),
+        )
+    }
+    #[cfg(target_os = "android")]
+    {
+        let (inner, sems) = android::prepare_direct_submit(
+            device,
+            queue,
+            frames.into_iter().filter_map(|imp| match &imp.frame.source {
+                Source::HardwareBuffer(b) => Some(b),
+                _ => None,
+            }),
+        );
+        (
+            DirectSubmitBarriers { inner },
+            DirectSubmitSems(sems.map(|g| Box::new(g) as Box<dyn Send + 'static>)),
+        )
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn submit_with_direct_barriers(
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+    barriers: DirectSubmitBarriers,
+) -> wgpu::SubmissionIndex {
+    #[cfg(target_os = "linux")]
+    {
+        linux::submit_with_barriers(queue, encoder, barriers.inner)
+    }
+    #[cfg(target_os = "android")]
+    {
+        android::submit_with_barriers(queue, encoder, barriers.inner)
+    }
+}

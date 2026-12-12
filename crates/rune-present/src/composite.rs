@@ -1,7 +1,6 @@
 //! Pure composition of sampled [`PresentedFrame`] layers (`LayerSample` translation, rectangular
 //! clip, and isolated group opacity) with the non-retained base [`Instance`] stream.
 
-use rune_paint::NO_CLIP;
 use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
 use super::content::RetainedLayerContent;
@@ -9,165 +8,14 @@ use super::frame::{LayerSample, PresentedFrame};
 use super::geom::PresentRect;
 use super::types::{CompositingMode, sanitize_scale};
 
-/// Tolerance (device pixels) when recognizing an outer ancestor clip edge during capture so
-/// moving the layer later re-intersects cleanly against the live clip without chopping shifted edges.
-const CLIP_MATCH_EPS_PX: f32 = 1e-2;
+mod clip;
+mod shifts;
 
-/// Any clip edge at or past this magnitude is open (`NO_CLIP`), matching `rune-paint`.
-const OPEN_EDGE_PX: f32 = 1e6;
-
-/// Summary of one [`composite_presented_instances`] pass, recording cumulative instance insertions
-/// per `z_slot` so deferred index-bearing draw records (`SurfaceDraw::before_instance`,
-/// `ElementShaderDraw::layer_instance`, `LayerMaskDraw::layer_instance`) remain exact.
-/// Single non-empty retained splice recorded during [`composite_presented_instances`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CompositeShift {
-    pub z_slot: usize,
-    pub surface_slot: usize,
-    pub inserted: usize,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CompositeShifts {
-    /// Sorted by `(z_slot, surface_slot)` for every non-empty retained splice.
-    pub entries: Vec<CompositeShift>,
-}
-
-impl CompositeShifts {
-    #[inline]
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    /// Shifts a base `Kind::Layer` instance index (`ElementShaderDraw` / `LayerMaskDraw`) by all
-    /// retained instances spliced at or before `base_index`.
-    #[inline]
-    pub fn offset_for(&self, base_index: u32) -> u32 {
-        let base = base_index as usize;
-        let mut add = 0usize;
-        for entry in &self.entries {
-            if entry.z_slot <= base {
-                add = add.saturating_add(entry.inserted);
-            } else {
-                break;
-            }
-        }
-        base.saturating_add(add).min(u32::MAX as usize) as u32
-    }
-
-    /// Shifts `surfaces[surface_idx].before_instance` without inverting a native surface emitted
-    /// immediately BEFORE a retained layer at the same `z_slot` (`surface_idx < surface_slot`).
-    #[inline]
-    pub fn surface_offset_for(&self, surface_idx: usize, base_before: u32) -> u32 {
-        let base = base_before as usize;
-        let mut add = 0usize;
-        for entry in &self.entries {
-            if entry.z_slot < base || (entry.z_slot == base && surface_idx >= entry.surface_slot) {
-                add = add.saturating_add(entry.inserted);
-            } else if entry.z_slot > base {
-                break;
-            }
-        }
-        base.saturating_add(add).min(u32::MAX as usize) as u32
-    }
-
-    /// Maps a composited `RuntimeCore::instances` index back to its original index in
-    /// `PresentBridge::base_instances`, or `None` if `composited_index` belongs to a spliced
-    /// retained layer.
-    #[inline]
-    pub fn base_index_for(&self, composited_index: usize) -> Option<usize> {
-        let mut add = 0usize;
-        for entry in &self.entries {
-            let start = entry.z_slot.saturating_add(add);
-            let end = start.saturating_add(entry.inserted);
-            if composited_index < start {
-                return Some(composited_index - add);
-            }
-            if composited_index < end {
-                return None;
-            }
-            add = add.saturating_add(entry.inserted);
-        }
-        Some(composited_index - add)
-    }
-
-    /// Returns `true` when no non-empty retained splice splits the interior of
-    /// `[base_start, base_end)`.
-    #[inline]
-    pub fn range_is_contiguous(&self, base_start: usize, base_end: usize) -> bool {
-        if base_start >= base_end {
-            return true;
-        }
-        !self
-            .entries
-            .iter()
-            .any(|e| e.inserted > 0 && e.z_slot > base_start && e.z_slot < base_end)
-    }
-
-    /// Allocation-free fingerprint of the splice layout for detecting changes across recomposites.
-    #[inline]
-    pub fn fingerprint(&self) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (self.entries.len() as u64);
-        for e in &self.entries {
-            for v in [e.z_slot as u64, e.surface_slot as u64, e.inserted as u64] {
-                h ^= v;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        }
-        h
-    }
-}
-
-/// Normalizes outer ancestor clip edges on captured instances to `NO_CLIP` so translating a
-/// retained layer never drags its old viewport/ancestor clip along with its children, while
-/// preserving tighter inner rectangular clips authored inside the subtree.
-#[doc(hidden)]
-pub fn normalize_outer_clip(instances: &mut [Instance], outer_clip_px: [f32; 4]) {
-    for inst in instances {
-        if matches!(inst.kind(), Some(Kind::LayerEnd)) {
-            continue;
-        }
-        if inst.clip[0] <= outer_clip_px[0] + CLIP_MATCH_EPS_PX {
-            inst.clip[0] = NO_CLIP[0];
-        }
-        if inst.clip[1] <= outer_clip_px[1] + CLIP_MATCH_EPS_PX {
-            inst.clip[1] = NO_CLIP[1];
-        }
-        if inst.clip[2] >= outer_clip_px[2] - CLIP_MATCH_EPS_PX {
-            inst.clip[2] = NO_CLIP[2];
-        }
-        if inst.clip[3] >= outer_clip_px[3] - CLIP_MATCH_EPS_PX {
-            inst.clip[3] = NO_CLIP[3];
-        }
-    }
-}
-
-/// Intersects an instance's axis-aligned clip rectangle `[x0, y0, x1, y1]` with `outer_clip_px`,
-/// honoring open `NO_CLIP` edges.
-#[inline]
-pub fn intersect_instance_clip(inner: [f32; 4], outer_clip_px: [f32; 4]) -> [f32; 4] {
-    let x0 = if inner[0].abs() >= OPEN_EDGE_PX {
-        outer_clip_px[0]
-    } else {
-        inner[0].max(outer_clip_px[0])
-    };
-    let y0 = if inner[1].abs() >= OPEN_EDGE_PX {
-        outer_clip_px[1]
-    } else {
-        inner[1].max(outer_clip_px[1])
-    };
-    let x1 = if inner[2].abs() >= OPEN_EDGE_PX {
-        outer_clip_px[2]
-    } else {
-        inner[2].min(outer_clip_px[2])
-    };
-    let y1 = if inner[3].abs() >= OPEN_EDGE_PX {
-        outer_clip_px[3]
-    } else {
-        inner[3].min(outer_clip_px[3])
-    };
-    [x0, y0, x1.max(x0), y1.max(y0)]
-}
+pub use clip::{
+    clip_faded_instance_to_outer_rect, intersect_instance_clip, normalize_outer_clip,
+    normalize_outer_clip_checked,
+};
+pub use shifts::{CompositeShift, CompositeShifts};
 
 /// Computes the exact device-pixel translation `(dx_px, dy_px)` for `sample` relative to its
 /// captured `content`, snapping strictly to whole device pixels once motion has settled.
@@ -226,19 +74,85 @@ pub fn sample_outer_clip_px(
     }
 }
 
+#[inline]
+fn sample_bounds_px(sample: &LayerSample, s: f32) -> [f32; 4] {
+    if !sample.has_active_motion {
+        [
+            (sample.screen_bounds.x * s).round(),
+            (sample.screen_bounds.y * s).round(),
+            (sample.screen_bounds.w * s).round(),
+            (sample.screen_bounds.h * s).round(),
+        ]
+    } else {
+        [
+            sample.screen_bounds.x * s,
+            sample.screen_bounds.y * s,
+            sample.screen_bounds.w * s,
+            sample.screen_bounds.h * s,
+        ]
+    }
+}
+
+/// Appends `src` translated by `(dx_px, dy_px)` and clipped to `outer_clip_px` at top-level
+/// (`inner_depth == 0`), never inserting per-instance `Kind::Layer` pairs that could corrupt inner
+/// `Kind::Layer`..`Kind::LayerEnd` scopes or multiply layers per glyph. Returns `true` when any
+/// top-level rounded clip or active soft fade straddles `outer_clip_px` and therefore needs a
+/// single outer `Kind::Layer` scope clipped to `outer_clip_px`.
+fn push_transformed_instances(
+    src: &[Instance],
+    src_marks: Option<&[u32]>,
+    dx_px: f32,
+    dy_px: f32,
+    outer_clip_px: [f32; 4],
+    out: &mut Vec<Instance>,
+    mut out_marks: Option<&mut Vec<u32>>,
+) -> bool {
+    out.reserve(src.len());
+    if let Some(m) = out_marks.as_deref_mut() {
+        m.reserve(src.len());
+    }
+    let translate = dx_px != 0.0 || dy_px != 0.0;
+    let mut inner_depth = 0u32;
+    let mut needs_outer_clip_layer = false;
+    for (idx, &raw) in src.iter().enumerate() {
+        let mut inst = raw;
+        let kind = inst.kind();
+        if translate && !matches!(kind, Some(Kind::LayerEnd)) {
+            inst.translate(dx_px, dy_px);
+        }
+        if inner_depth == 0 && clip_faded_instance_to_outer_rect(&mut inst, outer_clip_px).is_some()
+        {
+            needs_outer_clip_layer = true;
+        }
+        match kind {
+            Some(Kind::Layer) => inner_depth = inner_depth.saturating_add(1),
+            Some(Kind::LayerEnd) => inner_depth = inner_depth.saturating_sub(1),
+            _ => {}
+        }
+        out.push(inst);
+        if let Some(m) = out_marks.as_deref_mut() {
+            m.push(src_marks.and_then(|s| s.get(idx).copied()).unwrap_or(0));
+        }
+    }
+    needs_outer_clip_layer
+}
+
 /// Emits one visible retained layer's translated, clipped GPU instances into `out`.
 ///
 /// Sub-unit group opacity (`CompositingMode::IsolatedGroup`) ALWAYS wraps the unmodified full-alpha
 /// children in `Instance::begin_layer` .. `Instance::end_layer` so overlapping children rasterize
 /// into an isolated offscreen target and composite once at `group_opacity` instead of naively
-/// multiplying child alphas.
+/// multiplying child alphas. When `CompositingMode::Direct` has a content-local rounded clip or
+/// active soft fade straddling `outer_clip_px`, wraps the entire transformed slice once in a single
+/// outer `Kind::Layer` clipped to `outer_clip_px` (`IsolatedGroup` already supplies that outer
+/// `outer_clip_px` layer and emits no extra wrapper).
 pub fn append_sampled_layer_instances(
     sample: &LayerSample,
     content: &RetainedLayerContent,
     viewport: PresentRect,
     dpi_scale: f32,
     out: &mut Vec<Instance>,
-    out_marks: Option<&mut Vec<u32>>,
+    mut out_marks: Option<&mut Vec<u32>>,
 ) -> usize {
     if !sample.is_visible() || content.instances.is_empty() {
         return 0;
@@ -249,20 +163,31 @@ pub fn append_sampled_layer_instances(
     let s = sanitize_scale(dpi_scale);
     let (dx_px, dy_px) = sample_translation_px(sample, content, s);
     let start = out.len();
-    let src_marks = content.marks.as_deref();
-    let mut out_marks = out_marks;
+    let src_marks = content.marks.as_deref().map(Vec::as_slice);
+    let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
 
     match sample.compositing {
         CompositingMode::Direct => {
-            for (idx, &raw) in content.instances.iter().enumerate() {
-                let mut inst = raw;
-                if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
-                    inst.translate(dx_px, dy_px);
-                    inst.clip = intersect_instance_clip(inst.clip, outer_clip_px);
-                }
-                out.push(inst);
-                if let Some(marks) = out_marks.as_deref_mut() {
-                    marks.push(src_marks.and_then(|m| m.get(idx).copied()).unwrap_or(0));
+            let marks_start = out_marks.as_deref().map_or(0, Vec::len);
+            let needs_outer_clip_layer = push_transformed_instances(
+                &content.instances,
+                src_marks,
+                dx_px,
+                dy_px,
+                outer_clip_px,
+                out,
+                out_marks.as_deref_mut(),
+            );
+            if needs_outer_clip_layer && out.len() > start {
+                let bounds_px = sample_bounds_px(sample, s);
+                out.insert(
+                    start,
+                    Instance::begin_layer(bounds_px, outer_clip_px, LayerSpec::default()),
+                );
+                out.push(Instance::end_layer());
+                if let Some(marks) = out_marks {
+                    marks.insert(marks_start, root_mark);
+                    marks.push(root_mark);
                 }
             }
         }
@@ -270,21 +195,7 @@ pub fn append_sampled_layer_instances(
             if group_opacity <= 0.0 {
                 return 0;
             }
-            let bounds_px = if !sample.has_active_motion {
-                [
-                    (sample.screen_bounds.x * s).round(),
-                    (sample.screen_bounds.y * s).round(),
-                    (sample.screen_bounds.w * s).round(),
-                    (sample.screen_bounds.h * s).round(),
-                ]
-            } else {
-                [
-                    sample.screen_bounds.x * s,
-                    sample.screen_bounds.y * s,
-                    sample.screen_bounds.w * s,
-                    sample.screen_bounds.h * s,
-                ]
-            };
+            let bounds_px = sample_bounds_px(sample, s);
             let begin = Instance::begin_layer(
                 bounds_px,
                 outer_clip_px,
@@ -296,23 +207,23 @@ pub fn append_sampled_layer_instances(
                     clip_curve: ClipCurve::Circular,
                 },
             );
-            let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
+            out.reserve(content.instances.len() + 2);
             out.push(begin);
             if let Some(marks) = out_marks.as_deref_mut() {
+                marks.reserve(content.instances.len() + 2);
                 marks.push(root_mark);
             }
-            for (idx, &raw) in content.instances.iter().enumerate() {
-                let mut inst = raw;
-                if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
-                    inst.translate(dx_px, dy_px);
-                    inst.clip = intersect_instance_clip(inst.clip, outer_clip_px);
-                }
-                // Preserve full authored child opacity (`sample.child_opacity_scale() == 1.0`).
-                out.push(inst);
-                if let Some(marks) = out_marks.as_deref_mut() {
-                    marks.push(src_marks.and_then(|m| m.get(idx).copied()).unwrap_or(0));
-                }
-            }
+            // Preserve full authored child opacity (`sample.child_opacity_scale() == 1.0`).
+            // The enclosing `IsolatedGroup` layer already enforces `outer_clip_px`.
+            let _ = push_transformed_instances(
+                &content.instances,
+                src_marks,
+                dx_px,
+                dy_px,
+                outer_clip_px,
+                out,
+                out_marks.as_deref_mut(),
+            );
             out.push(Instance::end_layer());
             if let Some(marks) = out_marks {
                 marks.push(root_mark);

@@ -1,0 +1,1 @@
+- `SharedWindowSpec::on_popup_menu` lets a shared window display and resolve its own in-window context menus, including text editing actions.

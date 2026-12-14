@@ -11,6 +11,48 @@ use crate::{
 };
 
 #[test]
+fn in_window_popup_menu_is_delivered_and_resolved_in_its_shared_window() {
+    #[derive(Default)]
+    struct State {
+        request: Option<crate::PopupMenuRequest>,
+        pick: Option<String>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El { el() }
+
+    let mut app = App::new(AppSpec::new("Main", (400., 300.), State::default, view))
+        .in_window_popup_menus(true)
+        .on_popup_menu(|_, _, _| panic!("a shared window's menu reached the main window"));
+    let _panel = app.shared_window(
+        SharedWindowSpec::new("panel", "Panel", (240., 160.), view)
+            .on_popup_menu(|s, request, tx| {
+                assert_eq!(tx.window_key(), Some("panel"));
+                s.request = Some(request);
+            }),
+    );
+    let mut rt = app.headless_runtime((400., 300.), Env::new(false, 1.));
+    rt.frame(0.);
+    rt.with_window("panel", |w| {
+        w.window_focus(true);
+        w.frame(0.);
+        w.update(|_, tx| {
+            let items = crate::PopupMenu::new().item(crate::PopupItem::new("copy", "Copy"));
+            tx.popup_menu(items, (10., 10.), |s: &mut State, pick, tx| {
+                assert_eq!(tx.window_key(), Some("panel"));
+                s.pick = pick.map(str::to_owned);
+            });
+        });
+        w.frame(0.);
+        assert!(w.state.request.as_ref().is_some_and(crate::PopupMenuRequest::is_open));
+        w.update(|_, tx| tx.resolve_popup_menu(Some("copy")));
+        w.frame(0.);
+        assert!(!w.state.request.as_ref().unwrap().is_open());
+    }).unwrap();
+    rt.frame(0.);
+    assert_eq!(rt.state.pick.as_deref(), Some("copy"));
+}
+
+#[test]
 fn startup_shared_window_materializes_inherits_defaults_and_sets_window_keys() {
     #[derive(Default)]
     struct State {

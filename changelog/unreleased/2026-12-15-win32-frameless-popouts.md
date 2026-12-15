@@ -1,0 +1,1 @@
+- Windows now strips the caption and window edge from borderless top-level windows and owned popups, including after style changes during a drag.

@@ -1186,14 +1186,18 @@ unsafe fn public_window_callback_inner(
     let callback = || match msg {
         WM_NCCALCSIZE => {
             let window_flags = userdata.window_state_lock().window_flags;
-            if wparam == 0 || window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
+            if window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
                 result = ProcResult::DefWindowProc(wparam);
                 return;
             }
-            if window_flags.intersects(
-                WindowFlags::MARKER_BORDERLESS_FULLSCREEN
-                    | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
-            ) {
+            // WM_NCCALCSIZE may pass a single RECT on creation. Keep that entire
+            // rectangle as the client area, even when no later resize will follow.
+            if wparam == 0
+                || window_flags.intersects(
+                    WindowFlags::MARKER_BORDERLESS_FULLSCREEN
+                        | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
+                )
+            {
                 result = ProcResult::Value(0);
                 return;
             }

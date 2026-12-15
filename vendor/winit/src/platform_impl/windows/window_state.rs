@@ -315,12 +315,12 @@ impl WindowFlags {
         }
         if self.contains(WindowFlags::CHILD) {
             style |= WS_CHILD; // This is incompatible with WS_POPUP if that gets added eventually.
-
-            // Remove decorations window styles for child
-            if !self.contains(WindowFlags::MARKER_DECORATIONS) {
-                style &= !(WS_CAPTION | WS_BORDER);
-                style_ex &= !WS_EX_WINDOWEDGE;
-            }
+        }
+        // DWM may draw the caption before the first frame calculation. Strip it on
+        // top-level and owned windows too, including when apply_diff rewrites the styles.
+        if !self.contains(WindowFlags::MARKER_DECORATIONS) {
+            style &= !(WS_CAPTION | WS_BORDER);
+            style_ex &= !WS_EX_WINDOWEDGE;
         }
         if self.contains(WindowFlags::POPUP) {
             style |= WS_POPUP;
@@ -916,6 +916,58 @@ fn can_restore_rect_directly(show_cmd: u32, rect: RECT, monitor_exists: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(deprecated)] // Create hidden HWNDs without running an interactive event loop.
+    fn borderless_windows_use_the_whole_client_area_on_creation() {
+        use crate::dpi::{PhysicalPosition, PhysicalSize};
+        use crate::event_loop::EventLoop;
+        use crate::platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows};
+        use crate::window::Window;
+
+        let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
+        for (width, height, resizable) in [(420, 640, true), (224, 44, false), (880, 520, true)] {
+            let size = PhysicalSize::new(width, height);
+            let attrs = Window::default_attributes()
+                .with_visible(false)
+                .with_active(false)
+                .with_position(PhysicalPosition::new(40, 50))
+                .with_inner_size(size)
+                .with_resizable(resizable)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_no_redirection_bitmap(true);
+            let window = event_loop.create_window(attrs).unwrap();
+            assert_eq!(window.inner_size(), size);
+            assert_eq!(window.outer_size(), size);
+            assert_eq!(window.inner_position().unwrap(), window.outer_position().unwrap());
+        }
+    }
+
+    #[test]
+    fn frameless_windows_keep_their_styles_without_a_caption_or_window_edge() {
+        for kind in [WindowFlags::ON_TASKBAR, WindowFlags::POPUP, WindowFlags::CHILD] {
+            for resizable in [false, true] {
+                for shadow in [false, true] {
+                    for preview in [false, true] {
+                        let mut flags = kind | WindowFlags::TRANSPARENT;
+                        flags.set(WindowFlags::RESIZABLE, resizable);
+                        flags.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow);
+                        flags.set(
+                            WindowFlags::ALWAYS_ON_TOP | WindowFlags::IGNORE_CURSOR_EVENT,
+                            preview,
+                        );
+                        let (style, ex) = flags.to_window_styles();
+                        let (normal, normal_ex) =
+                            (flags | WindowFlags::MARKER_DECORATIONS).to_window_styles();
+                        assert_eq!(normal & WS_CAPTION, WS_CAPTION);
+                        assert_eq!(style, normal & !WS_CAPTION, "{flags:?}");
+                        assert_eq!(ex, normal_ex & !WS_EX_WINDOWEDGE, "{flags:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn fullscreen_styles_strip_frame_and_edge_bits_and_restore_on_exit() {

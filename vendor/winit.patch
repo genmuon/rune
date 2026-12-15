@@ -8533,7 +8533,7 @@ index 366e44c..67c4fc5 100644
          if module == 0 {
              return None;
 diff --git a/src/platform_impl/windows/event_loop.rs b/src/platform_impl/windows/event_loop.rs
-index 6d60c1c..7ad4ddc 100644
+index 6d60c1c..2b8e526 100644
 --- a/src/platform_impl/windows/event_loop.rs
 +++ b/src/platform_impl/windows/event_loop.rs
 @@ -18,8 +18,9 @@ use crate::utils::Lazy;
@@ -8634,21 +8634,30 @@ index 6d60c1c..7ad4ddc 100644
          for event in events {
              userdata.send_event(Event::WindowEvent {
                  window_id: RootWindowId(WindowId(window)),
-@@ -1165,6 +1190,13 @@ unsafe fn public_window_callback_inner(
+@@ -1161,10 +1186,21 @@ unsafe fn public_window_callback_inner(
+     let callback = || match msg {
+         WM_NCCALCSIZE => {
+             let window_flags = userdata.window_state_lock().window_flags;
+-            if wparam == 0 || window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
++            if window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
                  result = ProcResult::DefWindowProc(wparam);
                  return;
              }
-+            if window_flags.intersects(
-+                WindowFlags::MARKER_BORDERLESS_FULLSCREEN
-+                    | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
-+            ) {
++            // WM_NCCALCSIZE may pass a single RECT on creation. Keep that entire
++            // rectangle as the client area, even when no later resize will follow.
++            if wparam == 0
++                || window_flags.intersects(
++                    WindowFlags::MARKER_BORDERLESS_FULLSCREEN
++                        | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
++                )
++            {
 +                result = ProcResult::Value(0);
 +                return;
 +            }
  
              let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
  
-@@ -1217,35 +1249,47 @@ unsafe fn public_window_callback_inner(
+@@ -1217,35 +1253,47 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_NCLBUTTONDOWN => {
@@ -8724,7 +8733,7 @@ index 6d60c1c..7ad4ddc 100644
          },
  
          WM_CLOSE => {
-@@ -1268,6 +1312,7 @@ unsafe fn public_window_callback_inner(
+@@ -1268,6 +1316,7 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_NCDESTROY => {
@@ -8732,7 +8741,7 @@ index 6d60c1c..7ad4ddc 100644
              unsafe { super::set_window_long(window, GWL_USERDATA, 0) };
              userdata.userdata_removed.set(true);
              result = ProcResult::Value(0);
-@@ -1543,8 +1588,10 @@ unsafe fn public_window_callback_inner(
+@@ -1543,8 +1592,10 @@ unsafe fn public_window_callback_inner(
  
                  // Google Japanese Input and ATOK have both flags, so
                  // first, receive composing result if exist.
@@ -8743,7 +8752,7 @@ index 6d60c1c..7ad4ddc 100644
                          userdata.window_state_lock().ime_state = ImeState::Enabled;
  
                          userdata.send_event(Event::WindowEvent {
-@@ -1559,17 +1606,21 @@ unsafe fn public_window_callback_inner(
+@@ -1559,17 +1610,21 @@ unsafe fn public_window_callback_inner(
                  }
  
                  // Next, receive preedit range for next composing if exist.
@@ -8773,7 +8782,7 @@ index 6d60c1c..7ad4ddc 100644
                      }
                  }
              }
-@@ -1579,6 +1630,7 @@ unsafe fn public_window_callback_inner(
+@@ -1579,6 +1634,7 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_IME_ENDCOMPOSITION => {
@@ -8781,7 +8790,7 @@ index 6d60c1c..7ad4ddc 100644
              let ime_allowed_or_composing = {
                  let w = userdata.window_state_lock();
                  w.ime_allowed || w.ime_state != ImeState::Disabled
-@@ -1611,6 +1663,19 @@ unsafe fn public_window_callback_inner(
+@@ -1611,6 +1667,19 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::DefWindowProc(wparam);
          },
  
@@ -8801,7 +8810,7 @@ index 6d60c1c..7ad4ddc 100644
          WM_IME_SETCONTEXT => {
              // IME UI visibility flags are in lparam.
              let lparam = lparam & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
-@@ -1765,7 +1830,7 @@ unsafe fn public_window_callback_inner(
+@@ -1765,7 +1834,7 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -8810,7 +8819,7 @@ index 6d60c1c..7ad4ddc 100644
                  result = ProcResult::DefWindowProc(wparam);
              }
          },
-@@ -1778,7 +1843,7 @@ unsafe fn public_window_callback_inner(
+@@ -1778,7 +1847,7 @@ unsafe fn public_window_callback_inner(
              }
          },
  
@@ -8819,7 +8828,7 @@ index 6d60c1c..7ad4ddc 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Left;
              use crate::event::WindowEvent::MouseInput;
-@@ -1810,7 +1875,7 @@ unsafe fn public_window_callback_inner(
+@@ -1810,7 +1879,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -8828,7 +8837,7 @@ index 6d60c1c..7ad4ddc 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Right;
              use crate::event::WindowEvent::MouseInput;
-@@ -1842,7 +1907,7 @@ unsafe fn public_window_callback_inner(
+@@ -1842,7 +1911,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -8837,7 +8846,7 @@ index 6d60c1c..7ad4ddc 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Middle;
              use crate::event::WindowEvent::MouseInput;
-@@ -1874,7 +1939,7 @@ unsafe fn public_window_callback_inner(
+@@ -1874,7 +1943,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -8846,7 +8855,7 @@ index 6d60c1c..7ad4ddc 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::{Back, Forward, Other};
              use crate::event::WindowEvent::MouseInput;
-@@ -2674,3 +2739,198 @@ fn get_pointer_move_kind(
+@@ -2674,3 +2743,198 @@ fn get_pointer_move_kind(
          PointerMoveKind::None
      }
  }
@@ -10884,7 +10893,7 @@ index 228c6f0..68e7893 100644
 +    }
 +}
 diff --git a/src/platform_impl/windows/window_state.rs b/src/platform_impl/windows/window_state.rs
-index 8e24a4f..868f22e 100644
+index 8e24a4f..b534298 100644
 --- a/src/platform_impl/windows/window_state.rs
 +++ b/src/platform_impl/windows/window_state.rs
 @@ -4,20 +4,28 @@ use crate::keyboard::ModifiersState;
@@ -10967,6 +10976,25 @@ index 8e24a4f..868f22e 100644
      pub fn set_window_flags_in_place<F>(&mut self, f: F)
      where
          F: FnOnce(&mut WindowFlags),
+@@ -281,12 +315,12 @@ impl WindowFlags {
+         }
+         if self.contains(WindowFlags::CHILD) {
+             style |= WS_CHILD; // This is incompatible with WS_POPUP if that gets added eventually.
+-
+-            // Remove decorations window styles for child
+-            if !self.contains(WindowFlags::MARKER_DECORATIONS) {
+-                style &= !(WS_CAPTION | WS_BORDER);
+-                style_ex &= !WS_EX_WINDOWEDGE;
+-            }
++        }
++        // DWM may draw the caption before the first frame calculation. Strip it on
++        // top-level and owned windows too, including when apply_diff rewrites the styles.
++        if !self.contains(WindowFlags::MARKER_DECORATIONS) {
++            style &= !(WS_CAPTION | WS_BORDER);
++            style_ex &= !WS_EX_WINDOWEDGE;
+         }
+         if self.contains(WindowFlags::POPUP) {
+             style |= WS_POPUP;
 @@ -308,6 +342,8 @@ impl WindowFlags {
              WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
          ) {
@@ -11253,7 +11281,7 @@ index 8e24a4f..868f22e 100644
      pub fn adjust_rect(self, hwnd: HWND, mut rect: RECT) -> Result<RECT, io::Error> {
          unsafe {
              let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-@@ -543,3 +746,335 @@ impl CursorFlags {
+@@ -543,3 +746,387 @@ impl CursorFlags {
          Ok(())
      }
  }
@@ -11427,6 +11455,58 @@ index 8e24a4f..868f22e 100644
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    #[allow(deprecated)] // Create hidden HWNDs without running an interactive event loop.
++    fn borderless_windows_use_the_whole_client_area_on_creation() {
++        use crate::dpi::{PhysicalPosition, PhysicalSize};
++        use crate::event_loop::EventLoop;
++        use crate::platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows};
++        use crate::window::Window;
++
++        let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
++        for (width, height, resizable) in [(420, 640, true), (224, 44, false), (880, 520, true)] {
++            let size = PhysicalSize::new(width, height);
++            let attrs = Window::default_attributes()
++                .with_visible(false)
++                .with_active(false)
++                .with_position(PhysicalPosition::new(40, 50))
++                .with_inner_size(size)
++                .with_resizable(resizable)
++                .with_decorations(false)
++                .with_transparent(true)
++                .with_no_redirection_bitmap(true);
++            let window = event_loop.create_window(attrs).unwrap();
++            assert_eq!(window.inner_size(), size);
++            assert_eq!(window.outer_size(), size);
++            assert_eq!(window.inner_position().unwrap(), window.outer_position().unwrap());
++        }
++    }
++
++    #[test]
++    fn frameless_windows_keep_their_styles_without_a_caption_or_window_edge() {
++        for kind in [WindowFlags::ON_TASKBAR, WindowFlags::POPUP, WindowFlags::CHILD] {
++            for resizable in [false, true] {
++                for shadow in [false, true] {
++                    for preview in [false, true] {
++                        let mut flags = kind | WindowFlags::TRANSPARENT;
++                        flags.set(WindowFlags::RESIZABLE, resizable);
++                        flags.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow);
++                        flags.set(
++                            WindowFlags::ALWAYS_ON_TOP | WindowFlags::IGNORE_CURSOR_EVENT,
++                            preview,
++                        );
++                        let (style, ex) = flags.to_window_styles();
++                        let (normal, normal_ex) =
++                            (flags | WindowFlags::MARKER_DECORATIONS).to_window_styles();
++                        assert_eq!(normal & WS_CAPTION, WS_CAPTION);
++                        assert_eq!(style, normal & !WS_CAPTION, "{flags:?}");
++                        assert_eq!(ex, normal_ex & !WS_EX_WINDOWEDGE, "{flags:?}");
++                    }
++                }
++            }
++        }
++    }
 +
 +    #[test]
 +    fn fullscreen_styles_strip_frame_and_edge_bits_and_restore_on_exit() {

@@ -212,6 +212,15 @@ fn log_split_fallback(
     });
 }
 
+// A lens can read beyond its draw clip. Isolated layers can be rotated, so copy them whole.
+pub(super) fn backdrop_window(instance: &Instance, in_layer: bool) -> Option<[f32; 4]> {
+    let reach = instance.params[0] - 1.0;
+    (reach > 0.0 && reach.is_finite() && !in_layer).then(|| {
+        let [x, y, w, h] = instance.rect;
+        [x - reach, y - reach, x + w + reach, y + h + reach]
+    })
+}
+
 impl<'a, 'p> ActivePass<'a, 'p> {
     #[allow(clippy::too_many_arguments)]
     pub fn split_for_backdrop<'r>(
@@ -227,6 +236,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         copy: Option<&[[f32; 4]]>,
         hook: &mut EffectBackdropHook<'_>,
     ) -> Option<&'r rune_gpu::TextureView> {
+        let window = backdrop_window(instance, in_layer);
         self.split_for_backdrop_batch(
             renderer,
             &[(at, instance, scissor)],
@@ -234,7 +244,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             origin,
             size,
             in_layer,
-            copy,
+            copy.or_else(|| window.as_ref().map(std::slice::from_ref)),
             hook,
         )
     }

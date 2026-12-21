@@ -5,6 +5,42 @@ fn rect(rect: [f32; 4], fill: [f32; 4]) -> Instance {
 }
 
 #[test]
+fn prefix_resources_track_atlases_and_reject_partial_layers_and_external_inputs() {
+    use rune_paint::SpatialNode;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    rune_render_fx::layers::register_layer_effects();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let tile = rect([0.0, 0.0, 16.0, 16.0], [1.0; 4]);
+    let layer = Instance::begin_layer(tile.rect, NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    let probe = Instance { params: [1.0, KIND_EFFECT, 0.0, 1.0], ..tile };
+    let instances = [probe, layer, tile, Instance::end_layer()];
+    renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (32, 32));
+    let original = renderer.prefix_resources(1).unwrap();
+    assert_eq!(original.2, renderer.lcd_frame);
+    for end in 0..=5 {
+        let expected = matches!(end, 0 | 1 | 4).then_some(original);
+        assert_eq!(renderer.prefix_resources(end), expected, "prefix 0..{end}");
+    }
+
+    renderer.layers.bump_atlas_content_gen();
+    let glyphs = renderer.prefix_resources(1).unwrap();
+    assert_ne!(original.0, glyphs.0);
+    renderer.layers.bump_image_content_gen();
+    assert_ne!(glyphs.1, renderer.prefix_resources(1).unwrap().1);
+    renderer.set_effect_backdrops(&[EffectBackdropDraw::bounded(0)]);
+    assert_eq!(renderer.prefix_resources(1), None);
+    renderer.set_effect_backdrops(&[]);
+    assert!(renderer.prefix_resources(1).is_some());
+    renderer.set_spatial_nodes(&[
+        SpatialNode::IDENTITY,
+        SpatialNode { offset: [1.0, 0.0], ..SpatialNode::IDENTITY },
+    ]);
+    assert_eq!(renderer.prefix_resources(1), None);
+}
+
+#[test]
 fn backdrop_pool_is_lazy_reused_resized_and_follows_live_formats() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);

@@ -20,6 +20,8 @@ use crate::{Color, El};
     pub bleed: f32,
     /// Asks for a backdrop copy (`El::effect_backdrop`).
     pub backdrop: bool,
+    /// Additional points sampled outside the slot, independent of the draw clip.
+    pub reach: f32,
     /// Bounds the backdrop copy and draw scissor to the slot's clipped screen-space rect + bleed
     /// (or explicit `backdrop_rect` when set) (`El::effect_backdrop_bounded`).
     pub backdrop_bounded: bool,
@@ -42,6 +44,7 @@ impl PartialEq for EffectSlot {
     fn eq(&self, o: &Self) -> bool {
         self.bleed == o.bleed
             && self.backdrop == o.backdrop
+            && self.reach == o.reach
             && self.backdrop_bounded == o.backdrop_bounded
             && self.backdrop_coalesce == o.backdrop_coalesce
             && self.applies_opacity == o.applies_opacity
@@ -111,6 +114,14 @@ impl El {
     /// [`El::effect_applies_opacity(true)`](Self::effect_applies_opacity) is set.
     pub fn effect_backdrop(mut self, on: bool) -> Self {
         self.effect_slot_mut().backdrop = on;
+        self
+    }
+    /// Limits a backdrop copy to the slot's rect padded by `pt` points without changing the
+    /// draw scissor. Use with [`Self::effect_backdrop`] for lenses that sample past their clip.
+    /// Zero, invalid values and isolated layers keep full copies. Explicit bounded copies
+    /// ([`Self::effect_backdrop_bounded`]) take precedence.
+    pub fn effect_backdrop_reach(mut self, pt: f32) -> Self {
+        self.effect_slot_mut().reach = if pt.is_finite() { pt.max(0.0) } else { 0.0 };
         self
     }
     /// Bounds an [`El::effect_backdrop(true)`](Self::effect_backdrop) copy — and the slot's

@@ -478,6 +478,31 @@ fn missing_copy_diagnostic_dedup_suppresses_overflow_and_resets_on_new_tap_epoch
 }
 
 #[test]
+fn backdrop_reach_extends_the_copy_past_the_clip_only_for_root_slots() {
+    use super::split::backdrop_window;
+    use crate::{Instance, KIND_EFFECT};
+
+    let mut slot = Instance {
+        rect: [10.0, 20.0, 30.0, 40.0],
+        clip: [16.0, 26.0, 38.0, 58.0],
+        params: [1.0, KIND_EFFECT, 0.0, 2.0],
+        ..bytemuck::Zeroable::zeroed()
+    };
+    for request in [0.0, 1.0, f32::INFINITY, f32::NAN] {
+        slot.params[0] = request;
+        assert_eq!(backdrop_window(&slot, false), None);
+    }
+    for reach in [0.5, 8.0, 24.0] {
+        slot.params[0] = 1.0 + reach;
+        assert_eq!(
+            backdrop_window(&slot, false),
+            Some([10.0 - reach, 20.0 - reach, 40.0 + reach, 60.0 + reach]),
+        );
+        assert_eq!(backdrop_window(&slot, true), None);
+    }
+}
+
+#[test]
 fn clamp_copy_rect_and_plan_copy_use_exact_i64_bounds() {
     use super::blit::{CopyPlan, plan_copy};
     use super::{CopyRect, clamp_copy_rect};

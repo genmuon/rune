@@ -184,9 +184,9 @@ impl Pipes {
         self.targets.iter().flat_map(|t| t.built.iter().flatten()).filter(|p| p.get().is_some()).count()
     }
 
-    fn module(&self, kind: usize) -> &rune_gpu::ShaderModule {
+    pub(crate) fn module(&self, kind: usize, src: &str) -> &rune_gpu::ShaderModule {
         self.modules[kind].get_or_init(|| {
-            let (name, src) = SOURCES[kind];
+            let name = SOURCES[kind].0;
             #[cfg(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test)))]
             let source = std::borrow::Cow::Borrowed(src);
             #[cfg(not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test))))]
@@ -201,7 +201,7 @@ impl Pipes {
     }
 
     fn build(&self, kind: usize, blend: usize, format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline {
-        let module = self.module(kind);
+        let module = self.module(kind, SOURCES[kind].1);
         self.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some(SOURCES[kind].0),
             layout: Some(&self.layout),

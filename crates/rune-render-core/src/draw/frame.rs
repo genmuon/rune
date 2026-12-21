@@ -4,6 +4,35 @@ use crate::pass::{self, ActivePass};
 use crate::{EffectBackdropHook, EffectHook, EffectPhase, Renderer};
 
 impl Renderer {
+    /// Glyph and image atlas generations and LCD mode for a prepared prefix `0..end`.
+    /// Returns `None` for cuts through layers or independently changing inputs. The compositor
+    /// must also compare renderer identity, instances, frame settings and its own effects.
+    pub fn prefix_resources(&self, end: u32) -> Option<(u64, u64, bool)> {
+        if end > self.count
+            || self.has_any_surfaces()
+            || self.async_pipelines_pending()
+            || self.has_active_spatial_nodes()
+            || !self.layers.pending_backdrop_filters.is_empty()
+            || self.layers.effect_backdrops.pending.iter().any(|draw| draw.at < end)
+        {
+            return None;
+        }
+        for layer in &self.layers.plan {
+            if layer.begin < end
+                && (layer.end >= end
+                    || layer.cache.is_some()
+                    || layer.shader.is_some()
+                    || layer.mask.is_some()
+                    || layer.motion_blur.is_some()
+                    || layer.scroll_fade_blur.is_some()
+                    || layer.drop_shadow.is_some())
+            {
+                return None;
+            }
+        }
+        Some((self.layers.atlas_content_gen, self.layers.image_content_gen, self.lcd_frame))
+    }
+
     /// Encodes isolated layers and draws the frame into `view` (cleared to `clear`), calling
     /// `hook` at each effect slot (`El::effect`) in painter order. At slots with
     /// `El::effect_backdrop(true)`, ends the current pass, copies the target up to that slot into

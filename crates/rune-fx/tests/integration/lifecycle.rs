@@ -84,6 +84,34 @@ fn draw(gpu: &Gpu, fx: &mut FxRenderer, layers: &[FxLayer], into_encoder: bool) 
     target.read(&gpu.device)
 }
 
+#[cfg(feature = "wgsl-compiler")]
+#[test]
+fn custom_distortion_is_local_to_one_renderer_and_effect_family() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    rune::gpu::register_wgsl_compiler();
+    let mut custom = FxRenderer::with_distort_shader(
+        &gpu.device,
+        FORMAT,
+        FxOptions::default(),
+        "fn shade(i: Inst, px: vec2f) -> vec4f { return vec4f(0.0, i.p1.x, 0.0, 1.0); }",
+    );
+    let mut builtin = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
+    let center = ((40 * SIZE + 40) * 4) as usize;
+    let green = [0, 255, 0, 255];
+    for into_encoder in [false, true] {
+        let a = draw(&gpu, &mut custom, &[frosted()], into_encoder);
+        let b = draw(&gpu, &mut builtin, &[frosted()], into_encoder);
+        assert_eq!(a[center..center + 4], green);
+        assert_ne!(b[center..center + 4], green);
+        assert_eq!(
+            draw(&gpu, &mut custom, &[glow()], into_encoder),
+            draw(&gpu, &mut builtin, &[glow()], into_encoder)
+        );
+    }
+}
+
 #[test]
 fn uploads_recorded_into_the_frame_encoder_draw_the_same_without_a_submission_of_their_own() {
     let Some(gpu) = Gpu::test_headless() else { return };

@@ -312,6 +312,23 @@ impl FxRenderer {
         Self::with_pipeline_cache(device, format, opts, None)
     }
 
+    /// Creates a renderer with custom WGSL for its entire [`Fx::Distort`] family.
+    ///
+    /// The source follows the shared clip and effect prelude and must define
+    /// `fn shade(i: Inst, px: vec2f) -> vec4f` returning premultiplied linear color.
+    /// On native platforms, call `rune::gpu::register_wgsl_compiler()` before construction.
+    #[cfg(feature = "wgsl-compiler")]
+    pub fn with_distort_shader(
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        opts: FxOptions,
+        source: &str,
+    ) -> FxRenderer {
+        let renderer = Self::new(device, format, opts);
+        renderer.pipes.module(crate::pack::KIND_DISTORT, source);
+        renderer
+    }
+
     /// Like [`Self::new`], passing an optional `rune_gpu::PipelineCache` to lazily compiled effect,
     /// mask-pyramid, backdrop-blur, and fire-simulation pipelines on `device`.
     ///

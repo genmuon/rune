@@ -1,0 +1,1 @@
+- `rune-fx` adds `FxRenderer::with_distort_shader` to customize distortion WGSL for one renderer while keeping the built-in pipelines available to other renderers.

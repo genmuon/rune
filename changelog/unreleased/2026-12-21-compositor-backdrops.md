@@ -1,0 +1,1 @@
+- Let lens compositors copy beyond a slot's clip with `El::effect_backdrop_reach` and check atlas generations and LCD mode before reusing a prepared background with `Renderer::prefix_resources`.

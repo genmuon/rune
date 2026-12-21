@@ -36,6 +36,7 @@ pub struct SharedWindowSpec<S: 'static> {
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_frame_landed: Option<std::sync::Arc<dyn Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync>>,
     #[doc(hidden)] pub on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
+    #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
@@ -178,7 +179,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             key, title, size, min_size: None, view,
             poll: None, on_key: None, on_key_capture: None, on_key_up_capture: None,
             on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_clock_change: None, on_frame_landed: None, on_ime: None,
-            on_back_gesture: None,
+            on_popup_menu: None, on_back_gesture: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_event: None,
             on_close_request: None, on_open_failed: None, on_close: None, on_active_trim: None,
@@ -282,6 +283,10 @@ impl<S: 'static> SharedWindowSpec<S> {
     }
 
     spec_setters! { @opt
+        /// Handles in-window pop-up and context menus for this shared window.
+        /// Inherits [`App::in_window_popup_menus`](crate::App::in_window_popup_menus).
+        /// Call [`Tx::resolve_popup_menu`] in the window that opened the menu.
+        on_popup_menu(f: fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut Tx)) => on_popup_menu;
         /// Runs when this window becomes visible or hidden/occluded.
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => on_visibility;
         /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].

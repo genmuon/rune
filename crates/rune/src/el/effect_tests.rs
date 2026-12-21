@@ -21,6 +21,33 @@ fn default_effect_backdrop_emits_zero_side_table_entries() {
 }
 
 #[test]
+fn backdrop_reach_scales_with_the_slot_without_changing_its_bleed_or_draw_clip() {
+    fn view(_: &(), _: &mut crate::Cx<()>) -> El {
+        let slot = |mark| effect(mark).size(40.0, 30.0).effect_backdrop_reach(4.0);
+        row()
+            .size(160.0, 40.0)
+            .child(slot(1).effect_backdrop(true))
+            .child(slot(2).effect_backdrop(true).effect_applies_opacity(true))
+            .child(slot(3))
+    }
+    for scale in [1.0, 1.5, 2.0] {
+        let mut rt = Runtime::new((), view, (160.0, 40.0), Env::new(true, scale));
+        rt.frame(0.0);
+        assert!(rt.core().effect_backdrops().is_empty());
+        for mark in 1..=3 {
+            let slot = rt.core().instances.iter().find(|s| s.effect_mark() == Some(mark)).unwrap();
+            assert_eq!(slot.params[0], if mark == 3 { 0.0 } else { 1.0 + 4.0 * scale });
+            assert_eq!(slot.params[2], 0.0);
+        }
+    }
+    let plain = effect(1).vis.cold.effect;
+    assert_ne!(plain, effect(1).effect_backdrop_reach(1.0).vis.cold.effect);
+    for invalid in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(plain, effect(1).effect_backdrop_reach(invalid).vis.cold.effect);
+    }
+}
+
+#[test]
 fn bounded_and_coalesce_builders_emit_sparse_side_table_entries() {
     fn view(_: &(), _: &mut crate::Cx<()>) -> El {
         row()

@@ -127,6 +127,7 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     });
     core.host.has_on_frame_landed = hooks.on_frame_landed.is_some();
     hooks.on_ime = spec.on_ime;
+    hooks.on_popup_menu = spec.on_popup_menu;
     hooks.on_back_gesture = spec.on_back_gesture;
     hooks.turn_scope = turn_scope;
     if let Some(hook) = spec.options.window_pointer_hook() {

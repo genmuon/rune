@@ -89,7 +89,7 @@ subsecond = { version = "=0.7.10", optional = true }
 rune-json = { workspace = true }
 
 [dev-dependencies]
-rune-a11y = { workspace = true }
+rune-a11y = { workspace = true, default-features = true }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-json = { workspace = true }
 rune-layout = { workspace = true, features = ["css-grid"] }

@@ -17,7 +17,7 @@ wasmi = ["dep:wasmi"]
 [dependencies]
 procwatch = { workspace = true }
 # Identifier characters for the lexers' `is_id_start` and `is_id_continue` imports.
-rune-unicode = { workspace = true }
+rune-unicode = { workspace = true, default-features = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Vendored `highlights.wasm` uses 128-bit Wasm SIMD (`v128` / `i8x16`).

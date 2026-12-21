@@ -94,7 +94,7 @@ libc = { workspace = true }
 rune-vk-ffi = { workspace = true }
 
 [dev-dependencies]
-rune-wgsl = { workspace = true }
+rune-wgsl = { workspace = true, default-features = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rune-staging = { workspace = true }

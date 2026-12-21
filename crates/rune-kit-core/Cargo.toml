@@ -19,7 +19,7 @@ rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-sha = { workspace = true, default-features = false, optional = true }
 # Search's accent folding (`search`): NFD decomposition (shared with `rune-text`).
-rune-unicode = { workspace = true }
+rune-unicode = { workspace = true, default-features = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 rune-svg = { workspace = true, optional = true }

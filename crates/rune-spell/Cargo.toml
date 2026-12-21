@@ -32,7 +32,7 @@ rune-win32 = { workspace = true }
 rune-hunspell = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-rune-unicode = { workspace = true, optional = true }
+rune-unicode = { workspace = true, default-features = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
@@ -41,7 +41,7 @@ web-sys = { workspace = true, optional = true, features = ["AbortController", "A
 
 [dev-dependencies]
 rune-hunspell = { workspace = true }
-rune-unicode = { workspace = true }
+rune-unicode = { workspace = true, default-features = true }
 
 [lints]
 workspace = true

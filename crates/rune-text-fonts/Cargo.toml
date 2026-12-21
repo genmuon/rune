@@ -46,7 +46,7 @@ rune-core = { workspace = true }
 rune-font = { workspace = true }
 rune-text-types = { workspace = true }
 # Unified Unicode 17.0.0 properties and script metadata.
-rune-unicode = { workspace = true }
+rune-unicode = { workspace = true, default-features = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Optional on native and WASI targets (enabled by `embedded-sans`) for lazy inflation of bundled

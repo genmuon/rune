@@ -518,7 +518,7 @@ text-compare = ["png", "json", "rune-host/text-compare"]
 
 [dependencies]
 # Rune's owned accessibility tree, text/long-text model, and native macOS bridge.
-rune-a11y = { workspace = true, optional = true }
+rune-a11y = { workspace = true, default-features = true, optional = true }
 procwatch = { workspace = true, optional = true }
 rune-core = { workspace = true }
 rune-cpu-boot = { workspace = true, optional = true }
@@ -598,9 +598,9 @@ rune-log = { workspace = true }
 # WGSL validation in mask/motion-blur/transform unit tests.
 rune-render-core = { workspace = true, features = ["test-hooks"] }
 rune-render-fx = { workspace = true, features = ["test-hooks"] }
-rune-wgsl = { workspace = true }
+rune-wgsl = { workspace = true, default-features = true }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
-rune-a11y = { workspace = true }
+rune-a11y = { workspace = true, default-features = true }
 rune-cpu-boot = { workspace = true, features = ["test-hooks"] }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-layout = { workspace = true, features = ["css-grid"] }

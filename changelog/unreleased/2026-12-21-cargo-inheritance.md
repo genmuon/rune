@@ -1,0 +1,1 @@
+- Make the workspace consumable as a Git dependency by Cargo 1.98, preserving the default-feature choices of each crate.

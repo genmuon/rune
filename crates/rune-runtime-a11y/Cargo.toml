@@ -56,7 +56,7 @@ rune-text = { workspace = true, default-features = false, features = ["lite-api"
 rune-json = { workspace = true }
 
 [dev-dependencies]
-rune-a11y = { workspace = true }
+rune-a11y = { workspace = true, default-features = true }
 rune-json = { workspace = true }
 rune-runtime = { workspace = true, features = [
     "a11y-tree",

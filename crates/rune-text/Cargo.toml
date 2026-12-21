@@ -148,7 +148,7 @@ rune-text-fonts = { workspace = true, optional = true }
 rune-text-raster = { workspace = true, optional = true }
 rune-text-types = { workspace = true, optional = true }
 # Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
-rune-unicode = { workspace = true, optional = true }
+rune-unicode = { workspace = true, default-features = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = { workspace = true, optional = true }

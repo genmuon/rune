@@ -96,12 +96,9 @@ autohint = ["text-full", "rune-font?/autohint"]
 # (not implied by `text-full` or `web-browser`); omit under `default-features = false` to emit
 # scaled unhinted outlines instead.
 tt-hinting = ["text-full", "rune-font?/tt-hinting"]
-# Compatibility feature alias retained after retiring ICU4X's bundled complex-script dictionaries
-# (~3.8 MB). `rune-text` now uses `rune-unicode` for rule-based UAX #29/#14 segmentation plus
-# OS system delegation (`icu.dll` on Windows, public `CoreFoundation` `CFStringTokenizer` on Apple
-# by default or `libicucore.A.dylib` with `apple-private-apis`, `libicu.so` on Android,
-# `libicuuc.so` on Linux/BSD) and browser `Intl.Segmenter` on web.
-segmenter-dictionaries = []
+# On macOS, share one ICU4X dictionary for Han and kana rather than keeping
+# a system MeCab tokenizer resident per thread. Other targets use the OS.
+segmenter-dictionaries = ["dep:icu_segmenter"]
 # macOS/iOS: opt-in `libicucore.A.dylib` `ubrk_*` break-iterator delegation for complex-script
 # word and line segmentation (matching Chromium / `cjdict` on Japanese compounds such as `日本語`).
 # Apple's public SDK headers omit `ubrk.h`, so App Store review may reject an app built with it.
@@ -152,6 +149,9 @@ rune-unicode = { workspace = true, default-features = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+icu_segmenter = { version = "2.3", optional = true, default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # Minimal Apple runtime, CoreFoundation, CoreGraphics bitmap context rasterization (iOS colour

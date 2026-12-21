@@ -1,5 +1,5 @@
-//! Unit tests for Linux system `libicuuc.so` delegation, manifest dictionary gating for Apple
-//! (macOS/iOS) and Linux targets, and unavailable-ICU rule-based fallback.
+//! Unit tests for Linux system `libicuuc.so` delegation and unavailable-ICU rule-based fallback.
+
 
 use super::words_with_complex_segmenter;
 
@@ -20,21 +20,6 @@ fn unavailable_icu_falls_back_cleanly_to_rule_based_boundaries() {
     assert_eq!(
         slices(sample, &ends),
         vec!["Hello", " ", "ภาษาไทย", " ", "123", " ", "日本語", " ", "world"],
-    );
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn manifest_omits_ios_and_linux_baked_complex_scripts_by_default() {
-    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
-        .expect("read crates/rune-text/Cargo.toml");
-    assert!(
-        manifest.contains("segmenter-dictionaries = []"),
-        "segmenter-dictionaries opt-in feature must remain available for minimal/air-gapped containers",
-    );
-    assert!(
-        !manifest.contains("parley"),
-        "rune-text manifest must not depend on parley or parley_engine",
     );
 }
 

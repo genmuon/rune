@@ -806,13 +806,16 @@ mod win32_live {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn manifest_omits_windows_baked_line_dictionaries_by_default() {
+fn bundled_dictionaries_are_opt_in_and_macos_only() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-text/Cargo.toml");
-    assert!(
-        manifest.contains("segmenter-dictionaries = []"),
-        "segmenter-dictionaries must remain opt-in without parley"
-    );
+    let defaults = manifest.lines().find(|line| line.starts_with("default = ")).unwrap();
+    assert!(!defaults.contains("segmenter-dictionaries"));
+    assert!(manifest.contains(r#"segmenter-dictionaries = ["dep:icu_segmenter"]"#));
+    assert_eq!(manifest.matches("icu_segmenter = ").count(), 1);
+    let mac = manifest.split(r#"[target.'cfg(target_os = "macos")'.dependencies]"#)
+        .nth(1).unwrap().split("\n[").next().unwrap();
+    assert!(mac.lines().any(|l| l.starts_with("icu_segmenter = ") && l.contains("optional = true")));
     assert!(!manifest.contains("parley"), "rune-text manifest must not depend on parley");
     let win_section = manifest
         .split(r#"[target.'cfg(target_os = "windows")'.dependencies]"#)
@@ -853,6 +856,21 @@ mod macos_live {
             slices(text, &word_ends(text)),
             vec!["can't", " ", "foo", ".", "bar", " ", "1.5", " ", "v1.2.3", " ", "snake_case_name", "(", ")"]
         );
+    }
+
+    #[cfg(all(target_os = "macos", feature = "segmenter-dictionaries"))]
+    #[test]
+    fn shared_dictionary_keeps_offsets_consistent() {
+        for text in ["日本語", "私は日本語を話します", "今天的天气很好", "繁體中文斷詞測試"] {
+            let ends = words(text);
+            assert_eq!(ends.last(), Some(&text.len()));
+            assert!(ends.iter().all(|&b| b > 0 && text.is_char_boundary(b)));
+            assert!(ends.windows(2).all(|w| w[0] < w[1]));
+            let mut interior = Vec::new();
+            assert!(super::super::dictionary_words(text, "ja", &mut interior));
+            assert_eq!(interior, &ends[..ends.len() - 1]);
+        }
+        assert_eq!(words("日本語"), vec!["日本語".len()]);
     }
 
     #[test]

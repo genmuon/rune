@@ -1,0 +1,1 @@
+- On macOS, `segmenter-dictionaries` now lets apps share one ICU4X Chinese and Japanese dictionary across threads for text layout and selection. Default builds still use the system tokenizer.

@@ -153,9 +153,7 @@ tooling = ["devtools", "headless", "uber-shaders", "rune-el/tooling", "rune-runt
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
 keys-overlay = ["tooling", "rune-host/keys-overlay"]
-# Compatibility feature alias forwarded to `rune-text/segmenter-dictionaries`. Bundled ICU4X
-# word/line dictionaries have been retired in favour of `rune-unicode` plus OS system ICU /
-# browser `Intl.Segmenter` delegation.
+# Opt into a shared Han/kana dictionary on macOS. Other platforms keep their native backends.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Phase clocks and `RUNE_FRAME_LOG` instrumentation without implying `tooling`, `devtools`,
 # `headless`, `uber-shaders`, or `rune-preview` (enable `tooling` separately for headless CLI

@@ -2246,6 +2246,7 @@ dependencies = [
 name = "rune-text"
 version = "0.0.1"
 dependencies = [
+ "icu_segmenter",
  "libc",
  "procwatch",
  "rune-core",

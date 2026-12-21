@@ -1,6 +1,6 @@
 //! Word and line-break boundaries in Thai, Lao, Khmer, Burmese, Chinese and Japanese on macOS and
 //! iOS, mirroring Windows' `icu.dll` (`segmenter/win32.rs`) and Linux's `libicuuc.so`
-//! (`segmenter/unix.rs`) backends. Apple builds link none of ICU4X's complex-script dictionaries.
+//! (`segmenter/unix.rs`) backends. The default build needs no bundled dictionaries.
 //! `engine::analyze` uses these boundaries for word breaks inside those runs and line-break
 //! opportunities in Thai, Lao, Khmer and Burmese, and selection / word motion use [`words`].
 //!
@@ -8,7 +8,8 @@
 //! (`kCFStringTokenizerUnitWordBoundary`, available on macOS and iOS) so default builds contain no
 //! non-public `libicucore` or `ubrk_*` symbol names (Apple's public SDK headers omit `ubrk.h`).
 //! Note that `CFStringTokenizer` routes Japanese through Apple's MeCab splitter, which splits
-//! compounds such as `日本語` into `日本` + `語`.
+//! compounds such as `日本語` into `日本` + `語`. On macOS, `segmenter-dictionaries` shares
+//! ICU4X's Chinese/Japanese dictionary across threads instead. It keeps `日本語` intact.
 //!
 //! When the opt-in `apple-private-apis` feature is enabled, this module delegates directly to
 //! `/usr/lib/libicucore.A.dylib`'s `ubrk_*` (`UBRK_WORD`) API via `dlopen(..., RTLD_LAZY |
@@ -206,6 +207,14 @@ mod backend {
     pub(super) fn word_bounds(text: &str, language: &str) -> Option<Vec<usize>> {
         if text.is_empty() {
             return Some(Vec::new());
+        }
+        // Rune groups Han and kana in the same "ja" run. Use the same dictionary
+        // for shaping, selection and accessibility, without converting to UTF-16.
+        #[cfg(all(target_os = "macos", feature = "segmenter-dictionaries"))]
+        if language == "ja" {
+            use icu_segmenter::{WordSegmenter, options::WordBreakInvariantOptions};
+            let segmenter = WordSegmenter::new_dictionary(WordBreakInvariantOptions::default());
+            return Some(segmenter.segment_str(text).skip(1).collect());
         }
         let slot_kind = LangSlot::from_language(language);
 

@@ -39,6 +39,8 @@ pub struct MarkdownStyle {
     pub(super) heading_rule: [Option<(Color, f32)>; 6],
     /// Whether a heading opening the document keeps its top margin (`false` by default).
     pub(super) lead_heading_margin: bool,
+    /// See [`MarkdownStyle::tidy_breaks`].
+    pub(super) tidy_breaks: bool,
     /// Optional line height in points for list item paragraphs (and markers/tasks).
     pub(super) list_item_line_height: Option<f32>,
     /// Optional background chip behind [`Markdown::code_link`] spans.
@@ -244,6 +246,7 @@ impl MarkdownStyle {
             heading_level_colors: [None; 6],
             heading_rule: [None; 6],
             lead_heading_margin: false,
+            tidy_breaks: false,
             list_item_line_height: None,
             linked_code_chip: None,
             code_block: TextStyle { size: k.text_size(13.0), line_height: k.text_size(20.0), ..k.ty.mono },

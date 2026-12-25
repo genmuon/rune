@@ -124,11 +124,13 @@ pub(crate) enum MeasureScope {
         lazy_pua_materialized: u64,
         config_hash: u64,
         pretty_wrap: bool,
+        cjk_latin_gap: bool,
     },
     Local {
         instance_id: u64,
         text_epoch: u64,
         pretty_wrap: bool,
+        cjk_latin_gap: bool,
     },
 }
 
@@ -160,11 +162,12 @@ impl MeasureScope {
                 lazy_pua_materialized,
                 config_hash,
                 pretty_wrap,
+                cjk_latin_gap,
             } => {
                 let ptr = shared_ptr as u64;
                 let aliases = aliases_len as u64;
                 let files = files_len as u64;
-                let flags = u64::from(pretty_wrap);
+                let flags = u64::from(pretty_wrap) | u64::from(cjk_latin_gap) << 1;
                 let lo = mix(
                     SHARED_LO,
                     &[
@@ -197,8 +200,9 @@ impl MeasureScope {
                 instance_id,
                 text_epoch,
                 pretty_wrap,
+                cjk_latin_gap,
             } => {
-                let flags = u64::from(pretty_wrap);
+                let flags = u64::from(pretty_wrap) | u64::from(cjk_latin_gap) << 1;
                 let lo = mix(LOCAL_LO, &[instance_id, text_epoch, flags]) | (1u64 << 63);
                 let hi = mix(LOCAL_HI, &[flags, text_epoch, instance_id]);
                 (lo, hi)
@@ -284,7 +288,7 @@ impl TextSystem {
 
 #[inline]
 pub(crate) fn scope_of(t: &TextSystem) -> MeasureScope {
-    let pretty_wrap = crate::pretty_wrap();
+    let (pretty_wrap, cjk_latin_gap) = (crate::pretty_wrap(), crate::cjk_latin_gap());
     if !t.is_isolated()
         && !t.has_measurer()
         && !t.font_state.has_unresolved_or_pending_fallback()
@@ -299,12 +303,14 @@ pub(crate) fn scope_of(t: &TextSystem) -> MeasureScope {
             lazy_pua_materialized: crate::fonts::lazy_pua::materialized_epoch(),
             config_hash: t.measure_config_hash(),
             pretty_wrap,
+            cjk_latin_gap,
         };
     }
     MeasureScope::Local {
         instance_id: t.instance_id,
         text_epoch: t.text_epoch(),
         pretty_wrap,
+        cjk_latin_gap,
     }
 }
 

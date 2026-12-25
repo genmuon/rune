@@ -89,7 +89,7 @@ pub use span::{
 pub use spec::{
     ColumnPolicy, DEFAULT_MONO_TAB_COLUMNS, LineLayout, MiddleFit, MiddleTruncate,
     MiddleTruncateOptions, Run,
-    TextColumns, set_pretty_wrap,
+    TextColumns, set_cjk_latin_gap, set_pretty_wrap,
 };
 #[doc(hidden)]
-pub use spec::{HangingIndent, TextInput, pretty_wrap, trim_line_layouts};
+pub use spec::{HangingIndent, TextInput, cjk_latin_gap, pretty_wrap, trim_line_layouts};

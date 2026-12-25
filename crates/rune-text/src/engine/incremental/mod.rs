@@ -26,6 +26,7 @@ mod splice;
 mod tests;
 
 pub(crate) use audit::{VerifiedFace, face_is_window_safe};
+pub(in crate::engine) use splice::sum_cluster_advances;
 
 const CORE_PAD: usize = 32;
 const OUTER_PADS: [usize; 2] = [96, 384];

@@ -224,6 +224,8 @@ impl Shaper {
         );
         if !ok {
             reset_window_builder(&mut builder, text_len, base_level, quantize);
+        } else if crate::cjk_latin_gap() && !full_text.is_ascii() {
+            crate::engine::cjk_gap::apply(full_text, &[], &mut builder);
         }
         self.window_builder = Some(builder);
         let _ = grew;

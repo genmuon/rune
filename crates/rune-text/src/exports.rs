@@ -259,6 +259,9 @@ pub use crate::layout::pill_chips::pill_chips_with_images_in_lines;
 #[doc(hidden)]
 pub use crate::layout::pretty::pretty_wrap;
 pub use crate::layout::pretty::set_pretty_wrap;
+#[doc(hidden)]
+pub use rune_text_types::cjk_latin_gap;
+pub use rune_text_types::set_cjk_latin_gap;
 pub use crate::layout::rich::DEFAULT_MONO_TAB_COLUMNS;
 pub use crate::layout::rich::RichLayoutOptions;
 #[doc(hidden)]

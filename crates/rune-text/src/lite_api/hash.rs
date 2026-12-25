@@ -14,7 +14,7 @@ pub use rune_text_types::hash::{
     text_hash_certified,
 };
 pub use rune_text_types::spec::{
-    HangingIndent, LineLayout, pretty_wrap, set_pretty_wrap, trim_line_layouts,
+    HangingIndent, LineLayout, cjk_latin_gap, pretty_wrap, set_cjk_latin_gap, set_pretty_wrap, trim_line_layouts,
 };
 
 #[doc(hidden)]

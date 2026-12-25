@@ -133,6 +133,12 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::neutral(false).lead_heading_margin(true);
         /// ```
         [set] lead_heading_margin(on: bool) => lead_heading_margin;
+        /// Breaks prose the way a careful typesetter does (`false` by default): a number stays on
+        /// one line with its unit (`512 GB`, `30 天`), and under [`rune::text::set_pretty_wrap`] a
+        /// paragraph or heading doesn't end on a lone word. The paragraph still arriving under
+        /// [`Markdown::streaming`] keeps greedy lines until it closes, so only its last lines
+        /// move, once.
+        [set] tidy_breaks(on: bool) => tidy_breaks;
         /// Line height in points for paragraphs inside lists (and their list markers / task
         /// checkboxes), leaving top-level and quote paragraphs at [`Self::body_font`]'s line height.
         /// Non-finite or non-positive values restore the body line height.

@@ -241,7 +241,7 @@ impl Renderer<'_> {
                         inl_map,
                         s.headings[idx],
                         s.heading_ink(*l),
-                        super::inline::ParaJustify::Ragged,
+                        self.ragged(open_tail && self.streaming),
                     )
                     .role("heading")
                     .level(u32::from(l.saturating_add(self.heading_level_offset).min(6)));

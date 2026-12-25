@@ -1,0 +1,1 @@
+- Add `rune::text::set_cjk_latin_gap`, an app-wide switch that leaves a sixth of an em where Han or kana meets Latin letters or digits without a space, and `MarkdownStyle::tidy_breaks`, which keeps a number on one line with its unit and lets settled prose wrap pretty; both are off by default.

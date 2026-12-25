@@ -13,6 +13,7 @@ use rune_core::fx::{FxBuildHasher, FxHashMap};
 use rune_core::rest_hooks::{hash_usable_cap, register_thread_rest_hook, register_thread_trim_hook};
 use rune_unicode::{LineBreakOptions, line_break_boundaries};
 
+use crate::engine::break_table::chromium_break_override;
 use crate::engine::{BreakReason, BrokenParagraph, InlineBoxKind, LineView, PositionedItem};
 
 /// Merges OS-delegated Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities
@@ -84,11 +85,20 @@ fn line_breaks_into(
 ) {
     breaks.clear();
     let slice = &text[span.clone()];
-    breaks.extend(
-        line_break_boundaries(slice, LineBreakOptions::default())
-            .map(|b| span.start + b)
-            .filter(|&b| b > span.start && b < span.end && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e)),
-    );
+    let mut rule = line_break_boundaries(slice, LineBreakOptions::default()).peekable();
+    let (mut before_prev, mut prev) = (None, None);
+    for (at, ch) in slice.char_indices() {
+        while rule.next_if(|&b| b < at).is_some() {}
+        // The engine's own rules (`analyze`): a break it won't take would cost the text a line.
+        let allowed = prev.is_some_and(|p| {
+            chromium_break_override(before_prev, p, ch).unwrap_or_else(|| rule.peek() == Some(&at))
+        });
+        let b = span.start + at;
+        if allowed && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e) {
+            breaks.push(b);
+        }
+        (before_prev, prev) = (prev, Some(ch));
+    }
     #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
     merge_os_sea_line_breaks(slice, span.start, span.end, no_wrap_ranges, breaks);
 }

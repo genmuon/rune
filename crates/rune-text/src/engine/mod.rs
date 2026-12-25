@@ -16,6 +16,7 @@ pub mod ascii_table;
 pub mod bidi;
 pub mod break_table;
 pub mod breaker;
+mod cjk_gap;
 pub(crate) mod incremental;
 pub mod shaped;
 pub mod shaper;
@@ -611,6 +612,9 @@ impl EngineScratch {
                 collection,
                 &mut builder,
             );
+            if crate::cjk_latin_gap() && !text.is_ascii() {
+                cjk_gap::apply(text, inline_boxes, &mut builder);
+            }
         }
         spans::finalize_span_metrics_cached(
             &flattened,

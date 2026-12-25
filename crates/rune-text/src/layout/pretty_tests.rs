@@ -3,6 +3,24 @@ use crate::{Alignment, TextStyle, TextSystem};
 
 use super::line_breaks;
 
+/// Where the engine itself may break `text`.
+fn engine_soft_breaks(text: &str) -> Vec<usize> {
+    let mut analyzer = crate::engine::Analyzer::default();
+    let mut analysis = crate::engine::Analysis::default();
+    analyzer.analyze(
+        text,
+        crate::engine::BaseDirection::Auto,
+        crate::engine::AnalysisMode::default(),
+        crate::engine::LineBreakConfig::default(),
+        &[],
+        &mut analysis,
+    );
+    text.char_indices()
+        .zip(analysis.info.iter())
+        .filter_map(|((byte, _), info)| info.is_soft_wrap_before().then_some(byte))
+        .collect()
+}
+
 #[test]
 fn line_breaks_are_deterministic_across_calls_and_paragraphs() {
     let sample = "alpha beta gamma delta";
@@ -53,23 +71,6 @@ fn southeast_asian_line_breaks_match_engine_dictionaries() {
     #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
     crate::segmenter::install();
 
-    fn engine_soft_breaks(text: &str) -> Vec<usize> {
-        let mut analyzer = crate::engine::Analyzer::default();
-        let mut analysis = crate::engine::Analysis::default();
-        analyzer.analyze(
-            text,
-            crate::engine::BaseDirection::Auto,
-            crate::engine::AnalysisMode::default(),
-            crate::engine::LineBreakConfig::default(),
-            &[],
-            &mut analysis,
-        );
-        text.char_indices()
-            .zip(analysis.info.iter())
-            .filter_map(|((byte, _), info)| info.is_soft_wrap_before().then_some(byte))
-            .collect()
-    }
-
     for (script, sample) in [
         ("Thai", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
         ("Lao", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
@@ -114,4 +115,37 @@ fn non_complex_targets_keep_rule_based_line_segmenter() {
     );
     let latin = "one two three";
     assert_eq!(line_breaks(latin, 0..latin.len(), &[]), vec![4, 8]);
+}
+
+/// A break the breaker then refuses would leave the paragraph a line taller than it was.
+#[test]
+fn paths_addresses_and_figures_break_where_the_engine_breaks_and_keep_the_line_count() {
+    let pieces = [
+        "client-rune/src/view/widget/answers.rs", "https://example.com/a/b?c=d&e=f#g", "2026-12-25", "a-1", "and/or",
+        "(see", "below)", "foo_bar::baz", "$1,200.50", "512", "GB", "\"quoted\"", "the", "is", "review", "question",
+        "thread", "用Rust重写", "导出，", "3.5%", "x=y+z", "[1]", "e.g.", "today.", "last", "in",
+    ];
+    let mut ts = TextSystem::default();
+    let (mut seed, mut moved) = (7_u32, 0);
+    for _ in 0..400 {
+        let mut text = String::new();
+        for _ in 0..22 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            text.push_str(pieces[(seed >> 16) as usize % pieces.len()]);
+            text.push(' ');
+        }
+        let text = text.trim_end();
+        assert_eq!(line_breaks(text, 0..text.len(), &[]), engine_soft_breaks(text), "{text}");
+        let width = 150.0 + (seed % 200) as f32;
+        let mut starts = |pretty| {
+            let mut input = TextInput::plain(text, &[], TextStyle::new(14.0, 400.0).lh(20.0));
+            input.pretty = pretty;
+            let laid = ts.layout_for_spec(&input, 1.0, Some(width), Alignment::Start);
+            (0..laid.len()).filter_map(|i| laid.get(i)).map(|l| l.text_range().start).collect::<Vec<_>>()
+        };
+        let (greedy, pretty) = (starts(false), starts(true));
+        assert_eq!(greedy.len(), pretty.len(), "{width}: {text}");
+        moved += usize::from(greedy != pretty);
+    }
+    assert!(moved > 20, "only {moved} paragraphs were broken again");
 }

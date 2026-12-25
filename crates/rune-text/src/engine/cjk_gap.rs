@@ -48,8 +48,9 @@ struct Before {
 /// Widens the clusters of `builder` that end where Chinese or Japanese meets Latin. `text` is the
 /// whole paragraph, also when `builder` holds only a window of it.
 ///
-/// Known limit: a line that wraps at a seam keeps the gap at its end, and a ligature right before
-/// a seam gets none.
+/// Known limits: the gap is part of the character before the seam, so that character wraps when only
+/// its gap doesn't fit, and an underline or fill that ends there runs on under the gap. A ligature
+/// right before a seam gets none.
 pub(super) fn apply(text: &str, inline_boxes: &[InlineBox], builder: &mut ShapedParagraphBuilder) {
     let mut before: Option<Before> = None;
     // Whether each face is fixed pitch, once asked: columns of code stay columns.

@@ -267,6 +267,7 @@ pub fn metrics_scope_stamp() -> Option<(u64, u64)> {
                 lazy_pua_materialized: crate::fonts::lazy_pua::materialized_epoch(),
                 config_hash: t.measure_config_hash(),
                 pretty_wrap: crate::pretty_wrap(),
+                cjk_latin_gap: crate::cjk_latin_gap(),
             }
             .stamp();
             let lo = mix_stamp_words(
@@ -314,7 +315,7 @@ pub fn metrics_invalidation_epoch() -> Option<u64> {
                 t.fallback_chain.0,
                 t.font_state.fallbacks.unresolved_resolved_epoch,
                 t.measure_config_hash(),
-                u64::from(crate::pretty_wrap()),
+                u64::from(crate::pretty_wrap()) | u64::from(crate::cjk_latin_gap()) << 1,
                 shared_ptr,
                 shared_mut,
             ],

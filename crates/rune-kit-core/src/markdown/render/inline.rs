@@ -189,6 +189,9 @@ fn pad_style(
 pub(in crate::markdown) enum ParaJustify {
     /// Greedy line breaks, ragged right (default, headings, and block quotes with inline code).
     Ragged,
+    /// Ragged right without a lone word on the last line, where the app wraps pretty
+    /// ([`MarkdownStyle::tidy_breaks`]).
+    Tidy,
     /// Greedy line breaks with flush-justified closed lines and non-breaking code/link atoms:
     /// avoids re-running global total-fit reflow on an actively extending streaming tail.
     Greedy,
@@ -719,19 +722,24 @@ impl Renderer<'_> {
         }
     }
 
+    /// How unjustified prose breaks: an arriving tail stays greedy, so its lines hold still.
+    pub(in crate::markdown) fn ragged(&self, arriving: bool) -> ParaJustify {
+        if self.s.tidy_breaks && !arriving { ParaJustify::Tidy } else { ParaJustify::Ragged }
+    }
+
     /// Justification mode for a `Block::Para`: keeps greedy breaks on an actively growing
     /// streaming tail (without [`Markdown::reveal_lines`]) and preserves greedy breaks when that
     /// same paragraph settles via `streaming(true) -> streaming(false)`, while applying total-fit
     /// to settled blocks, blank-line-closed paragraphs, static documents, and line-revealed tails.
     pub(in crate::markdown) fn para_justify(&self, open_tail: bool, block_key: &str, map: Option<&SpanMap>, text: &str) -> ParaJustify {
-        if !self.justify {
-            return ParaJustify::Ragged;
-        }
-        let flow = self.flow.get();
         let live_tail = open_tail
             && self.streaming
             && self.reveal_lines.is_none()
             && (self.input_transform.is_some() || !self.tail_para_closed);
+        if !self.justify {
+            return self.ragged(live_tail);
+        }
+        let flow = self.flow.get();
         if live_tail {
             if let Some(doc_id) = self.doc_id {
                 let para_key = greedy_para_key(
@@ -789,18 +797,19 @@ impl Renderer<'_> {
             e = e.span_styles(span_styles);
         }
         let code = inl.spans.iter().any(|s| matches!(s.2, Style::Code));
-        let effective = if inl.text.contains(' ') && !(code && self.flow.get().quoted) {
-            justify
-        } else {
-            ParaJustify::Ragged
-        };
+        let stretches = inl.text.contains(' ') && !(code && self.flow.get().quoted);
+        let effective = if stretches || justify == ParaJustify::Tidy { justify } else { ParaJustify::Ragged };
         #[cfg(test)]
         record_para_justify(&inl.text, effective);
         e = match effective {
             ParaJustify::TotalFit => e.justify_total_fit().no_wrap_ranges(atoms(&resolved)),
             ParaJustify::Greedy => e.justify().wrap_greedy().no_wrap_ranges(atoms(&resolved)),
             ParaJustify::Ragged => e.wrap_greedy(),
+            ParaJustify::Tidy => e,
         };
+        if self.s.tidy_breaks {
+            e = e.no_wrap_ranges(super::units::ranges(&inl.text));
+        }
         if self.wrap_anywhere {
             e = e.wrap_anywhere();
         }

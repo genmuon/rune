@@ -813,3 +813,19 @@ pub fn set_pretty_wrap(on: bool) {
 pub fn pretty_wrap() -> bool {
     PRETTY.load(Ordering::Relaxed)
 }
+
+static CJK_LATIN_GAP: AtomicBool = AtomicBool::new(false);
+
+/// Leaves a sixth of an em between Chinese or Japanese and Latin letters or digits that touch
+/// without a space, as CSS `text-autospace: normal` does. The text keeps its bytes, so a copy, a
+/// caret and a selection see nothing added. A seam at a space, at punctuation, in a fixed-pitch
+/// face or in right-to-left text gets none. Call it before any text is laid out: layouts are
+/// cached. A browser build sets its own text and keeps it closed up.
+pub fn set_cjk_latin_gap(on: bool) {
+    CJK_LATIN_GAP.store(on, Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+pub fn cjk_latin_gap() -> bool {
+    CJK_LATIN_GAP.load(Ordering::Relaxed)
+}

@@ -240,7 +240,7 @@ fn cluster_glyph_len_raw(
     }
 }
 
-fn sum_cluster_advances(clusters: &[ShapedCluster], ligs: &[(u32, f32)], start: usize, end: usize) -> f32 {
+pub(in crate::engine) fn sum_cluster_advances(clusters: &[ShapedCluster], ligs: &[(u32, f32)], start: usize, end: usize) -> f32 {
     let mut sum = 0.0_f32;
     let mut ci = start;
     while ci < end {

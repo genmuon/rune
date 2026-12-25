@@ -659,6 +659,8 @@ mod justify_stream_tests;
 #[cfg(test)]
 mod justify_tests;
 #[cfg(test)]
+mod tidy_breaks_tests;
+#[cfg(test)]
 mod mermaid_stream_tests;
 #[cfg(test)]
 mod perf_tests;

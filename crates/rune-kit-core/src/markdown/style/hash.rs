@@ -239,6 +239,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         heading_level_colors,
         heading_rule,
         lead_heading_margin,
+        tidy_breaks,
         list_item_line_height,
         linked_code_chip,
         code_block,
@@ -395,6 +396,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
 
     state.write(&[
         u8::from(*lead_heading_margin),
+        u8::from(*tidy_breaks),
         u8::from(*list_outside),
         u8::from(*table_align),
         u8::from(*shortcut_keycaps),
@@ -619,6 +621,7 @@ mod tests {
         }
 
         // Sibling-module builders (`link_icon`, `margin`, `table`, `task`).
+        assert_invalidates(&base, base_true, "tidy_breaks", |s| s.tidy_breaks(true));
         assert_invalidates(&base, base_true, "link_icons", |s| s.link_icons(14.0, 4.0));
         assert_invalidates(&base, base_true, "list_margin", |s| s.list_margin(10.0, 20.0));
         assert_invalidates(&base, base_true, "quote_margin", |s| s.quote_margin(10.0, 20.0));

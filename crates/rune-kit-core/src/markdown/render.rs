@@ -7,6 +7,7 @@ mod blocks;
 mod chunks;
 mod code;
 mod inline;
+mod units;
 mod source_copy;
 
 pub(crate) use blocks::WINDOW_BLOCKS_MIN;
